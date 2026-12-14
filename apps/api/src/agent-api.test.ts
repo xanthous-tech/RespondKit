@@ -699,3 +699,394 @@ it("handles concurrent POST /v1/agent/threads/:id/replies with the same idempote
     await workflows.dispose();
   }
 });
+
+function captureThreadListQueries(database: D1Database) {
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const wrapStatement = (
+    stmt: D1PreparedStatement,
+    sqlText: string,
+    params: unknown[],
+  ): D1PreparedStatement =>
+    ({
+      bind(...nextParams: unknown[]) {
+        return wrapStatement(stmt.bind(...nextParams), sqlText, nextParams);
+      },
+      first<T = unknown>(colName?: string) {
+        return colName === undefined ? stmt.first<T>() : stmt.first<T>(colName);
+      },
+      run() {
+        return stmt.run();
+      },
+      all<T = unknown>() {
+        if (sqlText.includes('from "thread"')) queries.push({ sql: sqlText, params });
+        return stmt.all<T>();
+      },
+      raw<T = unknown[]>(options?: { columnNames?: boolean }) {
+        if (sqlText.includes('from "thread"')) queries.push({ sql: sqlText, params });
+        return options?.columnNames ? stmt.raw<T>({ columnNames: true }) : stmt.raw<T>();
+      },
+    }) as unknown as D1PreparedStatement;
+
+  const db = {
+    prepare(query: string) {
+      return wrapStatement(database.prepare(query), query, []);
+    },
+    batch(statements: D1PreparedStatement[]) {
+      return database.batch(statements);
+    },
+    exec(query: string) {
+      return database.exec(query);
+    },
+    withSession(constraintOrBookmark?: string) {
+      return database.withSession(constraintOrBookmark);
+    },
+    dump() {
+      return database.dump();
+    },
+  } as D1Database;
+
+  return { db, queries };
+}
+
+it("seeks message_thread_display_idx and thread_inbox_activity_idx with bounded D1 reads and full parity across pages", async () => {
+  const baseTs = 1_765_000_000_000;
+  const statements: D1PreparedStatement[] = [];
+  const push = (sqlText: string, ...params: unknown[]) => {
+    statements.push(env.DB.prepare(sqlText).bind(...params));
+  };
+
+  push(
+    "INSERT INTO inbox (id, workspace_id, product_id, name, status, default_locale, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', 'en', ?, ?)",
+    "inbox_sibling",
+    TEST_TOPOLOGY.workspaceId,
+    TEST_TOPOLOGY.productId,
+    "Sibling Inbox",
+    baseTs,
+    baseTs,
+  );
+  push(
+    "INSERT INTO workspace (id, slug, name, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
+    "workspace_other",
+    "other-workspace",
+    "Other Workspace",
+    baseTs,
+    baseTs,
+  );
+  push(
+    "INSERT INTO product (id, workspace_id, slug, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    "product_other",
+    "workspace_other",
+    "other-product",
+    "Other Product",
+    baseTs,
+    baseTs,
+  );
+  push(
+    "INSERT INTO inbox (id, workspace_id, product_id, name, status, default_locale, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', 'en', ?, ?)",
+    "inbox_other",
+    "workspace_other",
+    "product_other",
+    "Other Inbox",
+    baseTs,
+    baseTs,
+  );
+
+  let messageSeq = 0;
+  const seedThreadWithMessages = (input: {
+    id: string;
+    workspaceId: string;
+    inboxId: string;
+    status: "open" | "closed";
+    lastActivityAt: number;
+    entries: Array<{
+      direction: "customer_to_operator" | "operator_to_customer";
+      authorKind: "operator" | "agent" | "email" | null;
+      acceptedAt: number;
+    }>;
+  }) => {
+    const visitorId = `vis_${input.id}`;
+    push(
+      "INSERT INTO visitor (id, workspace_id, inbox_id, installation_id, email, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      visitorId,
+      input.workspaceId,
+      input.inboxId,
+      `inst_${input.id}`,
+      `${input.id}@example.test`,
+      baseTs,
+      baseTs,
+      input.lastActivityAt,
+    );
+    push(
+      "INSERT INTO thread (id, workspace_id, inbox_id, visitor_id, client_thread_id, status, created_at, updated_at, last_activity_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      input.id,
+      input.workspaceId,
+      input.inboxId,
+      visitorId,
+      `client_${input.id}`,
+      input.status,
+      baseTs,
+      input.lastActivityAt,
+      input.lastActivityAt,
+      input.status === "closed" ? input.lastActivityAt : null,
+    );
+    for (const entry of input.entries) {
+      messageSeq += 1;
+      const msgId = `msg_seed_${String(messageSeq).padStart(5, "0")}`;
+      const clientMessageId = entry.direction === "customer_to_operator" ? `cm_${msgId}` : null;
+      push(
+        `INSERT INTO message (
+          id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+          direction, author_kind, author_name, original_text, customer_visible_text,
+          accepted_at, processing_status, customer_availability, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', 'available', ?, ?)`,
+        msgId,
+        input.workspaceId,
+        input.inboxId,
+        input.id,
+        clientMessageId,
+        `wf_${msgId}`,
+        entry.direction,
+        entry.authorKind,
+        entry.authorKind ? `Name ${entry.authorKind}` : null,
+        "Seeded text",
+        "Seeded text",
+        entry.acceptedAt,
+        entry.acceptedAt,
+        entry.acceptedAt,
+      );
+    }
+  };
+
+  seedThreadWithMessages({
+    id: "thr_mixed",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 50_000,
+    entries: [
+      { direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 45_000 },
+      { direction: "operator_to_customer", authorKind: null, acceptedAt: baseTs + 46_000 },
+      { direction: "operator_to_customer", authorKind: "agent", acceptedAt: baseTs + 47_000 },
+      { direction: "operator_to_customer", authorKind: "operator", acceptedAt: baseTs + 48_000 },
+      { direction: "operator_to_customer", authorKind: "email", acceptedAt: baseTs + 49_000 },
+      { direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 50_000 },
+    ],
+  });
+  seedThreadWithMessages({
+    id: "thr_empty",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 40_000,
+    entries: [],
+  });
+  seedThreadWithMessages({
+    id: "thr_null_author",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 30_000,
+    entries: [
+      { direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 29_000 },
+      { direction: "operator_to_customer", authorKind: null, acceptedAt: baseTs + 30_000 },
+    ],
+  });
+  seedThreadWithMessages({
+    id: "thr_tie_b",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 20_000,
+    entries: [
+      { direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 19_000 },
+      { direction: "operator_to_customer", authorKind: "agent", acceptedAt: baseTs + 20_000 },
+    ],
+  });
+  seedThreadWithMessages({
+    id: "thr_tie_a",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 20_000,
+    entries: [
+      { direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 18_000 },
+      { direction: "operator_to_customer", authorKind: "operator", acceptedAt: baseTs + 19_500 },
+      { direction: "operator_to_customer", authorKind: "agent", acceptedAt: baseTs + 20_000 },
+    ],
+  });
+  seedThreadWithMessages({
+    id: "thr_oldest",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "open",
+    lastActivityAt: baseTs + 10_000,
+    entries: [{ direction: "customer_to_operator", authorKind: null, acceptedAt: baseTs + 10_000 }],
+  });
+  seedThreadWithMessages({
+    id: "thr_closed",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    status: "closed",
+    lastActivityAt: baseTs + 60_000,
+    entries: Array.from({ length: 20 }, (_, i) => ({
+      direction: i % 2 === 0 ? "customer_to_operator" : "operator_to_customer",
+      authorKind: i % 2 === 0 ? null : "operator",
+      acceptedAt: baseTs + 55_000 + i * 100,
+    })),
+  });
+
+  for (let i = 1; i <= 10; i++) {
+    seedThreadWithMessages({
+      id: `thr_sibling_${String(i).padStart(2, "0")}`,
+      workspaceId: TEST_TOPOLOGY.workspaceId,
+      inboxId: "inbox_sibling",
+      status: "open",
+      lastActivityAt: baseTs + i * 1_000,
+      entries: Array.from({ length: 15 }, (_, j) => ({
+        direction: j % 2 === 0 ? "customer_to_operator" : "operator_to_customer",
+        authorKind: j % 2 === 0 ? null : "agent",
+        acceptedAt: baseTs + i * 1_000 + j * 10,
+      })),
+    });
+  }
+
+  for (let i = 1; i <= 15; i++) {
+    seedThreadWithMessages({
+      id: `thr_foreign_${String(i).padStart(2, "0")}`,
+      workspaceId: "workspace_other",
+      inboxId: "inbox_other",
+      status: "open",
+      lastActivityAt: baseTs + i * 1_000,
+      entries: Array.from({ length: 25 }, (_, j) => ({
+        direction: j % 2 === 0 ? "customer_to_operator" : "operator_to_customer",
+        authorKind: j % 2 === 0 ? null : "operator",
+        acceptedAt: baseTs + i * 1_000 + j * 10,
+      })),
+    });
+  }
+
+  for (let i = 0; i < statements.length; i += 100) {
+    await env.DB.batch(statements.slice(i, i + 100));
+  }
+  await seedReadyDiscordThread("thr_mixed");
+
+  const capture = captureThreadListQueries(env.DB);
+  const page1Response = await request("/threads?state=open&limit=4", undefined, { DB: capture.db });
+  expect(page1Response.status).toBe(200);
+  const page1 = await page1Response.json<{
+    threads: Array<{
+      id: string;
+      workspaceId: string;
+      inboxId: string;
+      status: string;
+      state: string;
+      lastCustomerAt: string | null;
+      lastOperatorAt: string | null;
+      lastAgentAt: string | null;
+      visitor: { id: string; workspaceId: string; inboxId: string; email: string };
+      discordThreadUrl: string | null;
+    }>;
+    nextCursor: string | null;
+  }>();
+  expect(page1.nextCursor).not.toBeNull();
+
+  const page2Response = await request(
+    `/threads?state=open&limit=4&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+    undefined,
+    { DB: capture.db },
+  );
+  expect(page2Response.status).toBe(200);
+  const page2 = await page2Response.json<typeof page1>();
+  expect(page2.nextCursor).toBeNull();
+
+  const allThreads = [...page1.threads, ...page2.threads];
+  expect(page1.threads.map((t) => t.id)).toEqual([
+    "thr_mixed",
+    "thr_empty",
+    "thr_null_author",
+    "thr_tie_b",
+  ]);
+  expect(page2.threads.map((t) => t.id)).toEqual(["thr_tie_a", "thr_oldest"]);
+  expect(allThreads.every((t) => t.workspaceId === TEST_TOPOLOGY.workspaceId)).toBe(true);
+  expect(allThreads.every((t) => t.inboxId === TEST_TOPOLOGY.inboxId)).toBe(true);
+  expect(allThreads.every((t) => t.status === "open" && t.state === "open")).toBe(true);
+
+  const mixed = page1.threads[0]!;
+  expect(mixed.lastCustomerAt).toBe(new Date(baseTs + 50_000).toISOString());
+  expect(mixed.lastOperatorAt).toBe(new Date(baseTs + 49_000).toISOString());
+  expect(mixed.lastAgentAt).toBe(new Date(baseTs + 47_000).toISOString());
+  expect(mixed.discordThreadUrl).toBe(
+    `https://discord.com/channels/${TEST_TOPOLOGY.guildId}/${TEST_TOPOLOGY.discordThreadId}`,
+  );
+  expect(mixed.visitor).toMatchObject({
+    id: "vis_thr_mixed",
+    workspaceId: TEST_TOPOLOGY.workspaceId,
+    inboxId: TEST_TOPOLOGY.inboxId,
+    email: "thr_mixed@example.test",
+  });
+
+  const empty = page1.threads[1]!;
+  expect(empty.lastCustomerAt).toBeNull();
+  expect(empty.lastOperatorAt).toBeNull();
+  expect(empty.lastAgentAt).toBeNull();
+  expect(empty.discordThreadUrl).toBeNull();
+
+  const nullAuthor = page1.threads[2]!;
+  expect(nullAuthor.lastCustomerAt).toBe(new Date(baseTs + 29_000).toISOString());
+  expect(nullAuthor.lastOperatorAt).toBe(new Date(baseTs + 30_000).toISOString());
+  expect(nullAuthor.lastAgentAt).toBeNull();
+
+  const tieB = page1.threads[3]!;
+  expect(tieB.lastCustomerAt).toBe(new Date(baseTs + 19_000).toISOString());
+  expect(tieB.lastOperatorAt).toBeNull();
+  expect(tieB.lastAgentAt).toBe(new Date(baseTs + 20_000).toISOString());
+
+  const tieA = page2.threads[0]!;
+  expect(tieA.lastCustomerAt).toBe(new Date(baseTs + 18_000).toISOString());
+  expect(tieA.lastOperatorAt).toBe(new Date(baseTs + 19_500).toISOString());
+  expect(tieA.lastAgentAt).toBe(new Date(baseTs + 20_000).toISOString());
+
+  expect(capture.queries).toHaveLength(2);
+  const [firstPageQuery, cursorPageQuery] = capture.queries;
+
+  const firstPagePlan = (
+    await env.DB.prepare(`EXPLAIN QUERY PLAN ${firstPageQuery!.sql}`)
+      .bind(...firstPageQuery!.params)
+      .all<{ detail: string }>()
+  ).results.map((row) => row.detail);
+  const cursorPagePlan = (
+    await env.DB.prepare(`EXPLAIN QUERY PLAN ${cursorPageQuery!.sql}`)
+      .bind(...cursorPageQuery!.params)
+      .all<{ detail: string }>()
+  ).results.map((row) => row.detail);
+
+  for (const plan of [firstPagePlan, cursorPagePlan]) {
+    expect(
+      plan.filter((detail) =>
+        detail.includes(
+          "SEARCH message USING INDEX message_thread_display_idx (workspace_id=? AND thread_id=?)",
+        ),
+      ),
+    ).toHaveLength(3);
+    expect(plan.some((detail) => detail.includes("SCAN message"))).toBe(false);
+  }
+  expect(
+    cursorPagePlan.some((detail) =>
+      detail.includes(
+        "SEARCH thread USING INDEX thread_inbox_activity_idx (workspace_id=? AND inbox_id=? AND last_activity_at<?)",
+      ),
+    ),
+  ).toBe(true);
+
+  const firstPageResult = await env.DB.prepare(firstPageQuery!.sql)
+    .bind(...firstPageQuery!.params)
+    .all();
+  const cursorPageResult = await env.DB.prepare(cursorPageQuery!.sql)
+    .bind(...cursorPageQuery!.params)
+    .all();
+
+  expect(firstPageResult.meta.rows_read).toBeGreaterThan(0);
+  expect(firstPageResult.meta.rows_read).toBeLessThan(200);
+  expect(cursorPageResult.meta.rows_read).toBeGreaterThan(0);
+  expect(cursorPageResult.meta.rows_read).toBeLessThan(150);
+});

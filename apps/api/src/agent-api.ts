@@ -13,7 +13,7 @@ import {
   visitors,
   type InboxContext,
 } from "@respondkit/workspaces";
-import { and, asc, desc, eq, gt, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, lte, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -189,13 +189,13 @@ export function createAgentApp() {
         guildId: discordIntegrations.guildId,
         lastCustomerAt: sql<
           number | null
-        >`(SELECT max(accepted_at) FROM message WHERE thread_id=${threads.id} AND direction='customer_to_operator')`,
+        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='customer_to_operator')`,
         lastOperatorAt: sql<
           number | null
-        >`(SELECT max(accepted_at) FROM message WHERE thread_id=${threads.id} AND direction='operator_to_customer' AND (author_kind IS NULL OR author_kind<>'agent'))`,
+        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='operator_to_customer' AND (author_kind IS NULL OR author_kind<>'agent'))`,
         lastAgentAt: sql<
           number | null
-        >`(SELECT max(accepted_at) FROM message WHERE thread_id=${threads.id} AND direction='operator_to_customer' AND author_kind='agent')`,
+        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='operator_to_customer' AND author_kind='agent')`,
       })
       .from(threads)
       .innerJoin(
@@ -214,9 +214,12 @@ export function createAgentApp() {
           eq(threads.inboxId, inbox.inboxId),
           query.state ? eq(threads.status, query.state) : undefined,
           cursor
-            ? or(
-                lt(threads.lastActivityAt, new Date(cursor.at)),
-                and(eq(threads.lastActivityAt, new Date(cursor.at)), lt(threads.id, cursor.id)),
+            ? and(
+                lte(threads.lastActivityAt, new Date(cursor.at)),
+                or(
+                  lt(threads.lastActivityAt, new Date(cursor.at)),
+                  and(eq(threads.lastActivityAt, new Date(cursor.at)), lt(threads.id, cursor.id)),
+                ),
               )
             : undefined,
         ),
