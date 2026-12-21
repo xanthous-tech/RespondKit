@@ -40,11 +40,11 @@ function baseTopology(extraInboxFields: Record<string, unknown> = {}) {
 }
 
 describe("topologyConfigurationSchema", () => {
-  it("validates topology without Discord settings and seeds only workspace, product, inbox, and origins", () => {
+  it("validates topology without Discord settings and seeds only workspace, product, inbox, and origins", async () => {
     const configuration = topologyConfigurationSchema.parse(baseTopology());
     expect(listPublicInboxIds(configuration)).toEqual(["inbox_first", "inbox_second"]);
 
-    const sql = buildTopologySeedSql(configuration);
+    const sql = await buildTopologySeedSql(configuration);
     expect(sql).toContain("INSERT INTO workspace");
     expect(sql).toContain("INSERT INTO product");
     expect(sql).toContain("INSERT INTO inbox");
@@ -53,7 +53,7 @@ describe("topologyConfigurationSchema", () => {
     expect(sql).not.toContain("discord_operator_allowlist");
   });
 
-  it("ignores optional legacy discord and email.operator fields without seeding them", () => {
+  it("ignores optional legacy discord and email.operator fields without seeding them", async () => {
     const configuration = topologyConfigurationSchema.parse(
       baseTopology({
         email: {
@@ -72,7 +72,7 @@ describe("topologyConfigurationSchema", () => {
       }),
     );
 
-    const sql = buildTopologySeedSql(configuration);
+    const sql = await buildTopologySeedSql(configuration);
     expect(sql).not.toContain("discord_integration");
     expect(sql).not.toContain("discord_operator_allowlist");
     expect(sql).not.toContain("forwardTo");
