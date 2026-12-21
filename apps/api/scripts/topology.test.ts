@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { collectDiscordCommandTargets, topologyConfigurationSchema } from "./topology";
+import { buildTopologySeedSql, listPublicInboxIds, topologyConfigurationSchema } from "./topology";
 
-function topologyWithApplications(firstApplicationId: string, secondApplicationId: string) {
+function baseTopology(extraInboxFields: Record<string, unknown> = {}) {
   return {
     workspaces: [
       {
@@ -19,30 +19,16 @@ function topologyWithApplications(firstApplicationId: string, secondApplicationI
                 id: "inbox_first",
                 name: "First inbox",
                 allowedOrigins: ["https://first.example.com"],
-                discord: {
-                  id: "discord_first",
-                  applicationId: firstApplicationId,
-                  guildId: "200000000000000001",
-                  forumChannelId: "300000000000000001",
-                  operators: {
-                    userIds: ["400000000000000001"],
-                    roleIds: [],
-                  },
-                },
+                ...extraInboxFields,
               },
               {
                 id: "inbox_second",
                 name: "Second inbox",
                 allowedOrigins: ["https://second.example.com"],
-                discord: {
-                  id: "discord_second",
-                  applicationId: secondApplicationId,
-                  guildId: "200000000000000002",
-                  forumChannelId: "300000000000000002",
-                  operators: {
-                    userIds: [],
-                    roleIds: ["400000000000000002"],
-                  },
+                email: {
+                  from: "support@example.com",
+                  name: "Support",
+                  replyDomain: "reply.example.com",
                 },
               },
             ],
@@ -54,36 +40,49 @@ function topologyWithApplications(firstApplicationId: string, secondApplicationI
 }
 
 describe("topologyConfigurationSchema", () => {
-  it("supports several guilds owned by one deployed Discord application", () => {
-    const configuration = topologyConfigurationSchema.parse(
-      topologyWithApplications("100000000000000001", "100000000000000001"),
-    );
+  it("validates topology without Discord settings and seeds only workspace, product, inbox, and origins", async () => {
+    const configuration = topologyConfigurationSchema.parse(baseTopology());
+    expect(listPublicInboxIds(configuration)).toEqual(["inbox_first", "inbox_second"]);
 
-    expect(collectDiscordCommandTargets(configuration)).toEqual([
-      {
-        applicationId: "100000000000000001",
-        guildId: "200000000000000001",
-      },
-      {
-        applicationId: "100000000000000001",
-        guildId: "200000000000000002",
-      },
-    ]);
+    const sql = await buildTopologySeedSql(configuration);
+    expect(sql).toContain("INSERT INTO workspace");
+    expect(sql).toContain("INSERT INTO product");
+    expect(sql).toContain("INSERT INTO inbox");
+    expect(sql).toContain("INSERT INTO allowed_origin");
+    expect(sql).not.toContain("discord_integration");
+    expect(sql).not.toContain("discord_operator_allowlist");
   });
 
-  it("rejects Discord applications that cannot share the Worker public key", () => {
-    const result = topologyConfigurationSchema.safeParse(
-      topologyWithApplications("100000000000000001", "100000000000000002"),
-    );
-
-    expect(result.success).toBe(false);
-    if (result.success) return;
-
-    expect(result.error.issues).toContainEqual(
-      expect.objectContaining({
-        message: "All Discord integrations in one API deployment must use the same application ID",
-        path: ["workspaces", 0, "products", 0, "inboxes", 1, "discord", "applicationId"],
+  it("ignores optional legacy discord and email.operator fields without seeding them", async () => {
+    const configuration = topologyConfigurationSchema.parse(
+      baseTopology({
+        email: {
+          from: "support@example.com",
+          name: "Support",
+          replyDomain: "reply.example.com",
+          operator: {
+            forwardTo: "owner@example.net",
+            allowedReplyFrom: ["owner@example.net"],
+          },
+        },
+        discord: {
+          id: "discord_legacy",
+          applicationId: "100000000000000001",
+        },
       }),
     );
+
+    const sql = await buildTopologySeedSql(configuration);
+    expect(sql).not.toContain("discord_integration");
+    expect(sql).not.toContain("discord_operator_allowlist");
+    expect(sql).not.toContain("forwardTo");
+  });
+
+  it("rejects duplicate inbox IDs", () => {
+    const topology = baseTopology();
+    topology.workspaces[0]!.products[0]!.inboxes[1]!.id = "inbox_first";
+
+    const result = topologyConfigurationSchema.safeParse(topology);
+    expect(result.success).toBe(false);
   });
 });

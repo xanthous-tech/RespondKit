@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 
-import { buildTopologySeedSql, listPublicInboxIds, loadTopologyConfiguration } from "./topology";
+import { buildTopologySeedSql, listPublicInboxIds } from "../src/domain/topology";
+import { loadTopologyConfiguration } from "./topology";
 
 const apiDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const defaultConfigPath = resolve(apiDirectory, "config/workspaces.local.json");
@@ -97,14 +98,16 @@ async function runWrangler(arguments_: readonly string[]): Promise<void> {
 
 function targetArguments(options: ApplyOptions): readonly string[] {
   const arguments_ = [options.remote ? "--remote" : "--local"];
-  if (options.environment !== undefined) arguments_.push("--env", options.environment);
+  if (options.environment !== undefined) {
+    arguments_.push("--env", options.environment);
+  }
   return arguments_;
 }
 
 async function main(): Promise<void> {
   const options = parseOptions();
   const configuration = await loadTopologyConfiguration(options.configPath);
-  const seedSql = buildTopologySeedSql(configuration);
+  const seedSql = await buildTopologySeedSql(configuration);
 
   if (options.dryRun) {
     console.log(seedSql);
@@ -139,7 +142,9 @@ function printPublicInboxIds(
   console.log(
     `${verb} topology. Public widget inbox ID${listPublicInboxIds(configuration).length === 1 ? "" : "s"}:`,
   );
-  for (const inboxId of listPublicInboxIds(configuration)) console.log(`  ${inboxId}`);
+  for (const inboxId of listPublicInboxIds(configuration)) {
+    console.log(`  ${inboxId}`);
+  }
 }
 
 await main().catch((error: unknown) => {

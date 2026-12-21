@@ -9,9 +9,7 @@ const baselinePath = resolve(import.meta.dirname, "crap-baseline.json");
 const threshold = 20;
 const packages = [
   { path: "packages/protocol", strict: true },
-  { path: "packages/workspaces", strict: false },
-  { path: "packages/conversations", strict: false },
-  { path: "apps/api", strict: false },
+  { path: "apps/api", strict: true },
 ];
 
 function git(args) {

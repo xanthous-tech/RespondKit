@@ -19,21 +19,7 @@
                 "from": "support@example.com",
                 "name": "Example Support",
                 "replyDomain": "reply.example.com",
-                "unreadDelaySeconds": 600,
-                "operator": {
-                  "forwardTo": "support-team@example.net",
-                  "allowedReplyFrom": ["owner@example.net"]
-                }
-              },
-              "discord": {
-                "id": "discord_example",
-                "applicationId": "111111111111111111",
-                "guildId": "222222222222222222",
-                "forumChannelId": "333333333333333333",
-                "operators": {
-                  "userIds": ["444444444444444444"],
-                  "roleIds": []
-                }
+                "unreadDelaySeconds": 600
               }
             }
           ]

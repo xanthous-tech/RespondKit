@@ -7,7 +7,7 @@ import {
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import { createHttpApp } from "./http";
-import { verifyCustomerIdentity } from "./customer-identity";
+import { verifyCustomerIdentity } from "./domain/customer-identity";
 import { createTestEnv, seedTopology, TEST_ORIGIN, TEST_TOPOLOGY } from "../test/fixtures";
 import { identityToken, IDENTITY_TEST_KEY } from "../test/identity";
 

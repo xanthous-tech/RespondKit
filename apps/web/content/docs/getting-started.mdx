@@ -6,11 +6,11 @@ icon: Rocket
 
 ## 1. Prepare one inbox per product
 
-An inbox controls the allowed client origins, Discord forum and operators, default locale, and optional email sender. Use separate staging and production inboxes. All platforms of the same product can share an inbox when you want verified account history across devices.
+An inbox controls the allowed client origins, default locale, and optional customer email sender. Use separate staging and production inboxes. All platforms of the same product can share an inbox when you want verified account history across devices.
 
 Your integration needs three public values: the RespondKit API URL, the inbox ID, and an allowed product origin. Native apps supply the configured origin explicitly. The origin is a routing restriction; account access requires [verified identity](/docs/identity).
 
-The deployment owner provisions these values using the repository's [workspace configuration example](https://github.com/xanthous-tech/RespondKit/blob/main/apps/api/config/workspaces.example.json). Never put Discord, email, or identity-signing secrets into a client.
+The deployment owner provisions these values using the repository's [workspace configuration example](https://github.com/xanthous-tech/RespondKit/blob/main/apps/api/config/workspaces.example.json). Never put agent, email, or identity-signing secrets into a client.
 
 ## 2. Check that the feature is released
 
@@ -31,9 +31,9 @@ Supply your authenticated user's ID and email when available. Add a backend-sign
 
 ## 4. Verify the support loop
 
-Send a message from a staging client. Find the matching Discord forum thread and send `/reply message:Hello from support`. Confirm the reply appears in the app and the read checkmark appears in Discord after viewing it.
+Send a message from a staging client. List open threads through `GET /v1/agent/threads`, read the thread with `GET /v1/agent/threads/:id`, and post a reply through `POST /v1/agent/threads/:id/replies`. Confirm the reply appears in the app and the client sends a read acknowledgement after viewing it.
 
-Then close chat while keeping the app foregrounded. Send another operator reply and confirm the unread indicator appears. Test logout and a second account before using real customer data.
+Then close chat while keeping the app foregrounded. Send another reply and confirm the unread indicator appears. Test logout and a second account before using real customer data.
 
 ## 5. Enable optional features
 

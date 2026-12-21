@@ -27,18 +27,30 @@ const effectOnlyInTheBackend = {
   ],
 };
 
+const operationsReachTheOutsideThroughServices = {
+  patterns: [
+    {
+      group: [
+        "drizzle-orm",
+        "drizzle-orm/*",
+        "../services/db",
+        "../services/db.*",
+        "../schema",
+        "../schema/*",
+        "../boundary",
+        "../boundary.*",
+        "../../db",
+        "../../db.*",
+      ],
+      message:
+        "An operation never touches Drizzle or raw D1 directly. Use a repository or service from apps/api/src/backend.",
+    },
+  ],
+};
+
 const legacyComplexityFiles = [
-  "apps/api/src/activity-service.ts",
-  "apps/api/src/discord-activity.ts",
-  "apps/api/src/discord-translation.ts",
-  "apps/api/src/email-ingress.ts",
-  "apps/api/src/http.ts",
-  "apps/api/src/workflows/message.ts",
   "apps/widget/src/demo-api.ts",
   "packages/api-client/src/client.ts",
-  "packages/discord/src/interactions.ts",
-  "packages/discord/src/repository.ts",
-  "packages/discord/src/rest.ts",
   "packages/paraglide-resources/src/index.ts",
   "packages/react-native/src/screen.tsx",
   "packages/react/src/widget/respondkit-widget.tsx",
@@ -47,35 +59,6 @@ const legacyComplexityFiles = [
 ];
 
 const legacyCurlyFiles = [
-  "apps/api/scripts/config-apply.ts",
-  "apps/api/scripts/discord-join-operators.ts",
-  "apps/api/scripts/topology.test.ts",
-  "apps/api/scripts/topology.ts",
-  "apps/api/src/activity-service.ts",
-  "apps/api/src/activity.test.ts",
-  "apps/api/src/agent-api.test.ts",
-  "apps/api/src/agent-api.ts",
-  "apps/api/src/agent-migration.test.ts",
-  "apps/api/src/attachments.ts",
-  "apps/api/src/customer-identity.ts",
-  "apps/api/src/discord-activity.ts",
-  "apps/api/src/discord-translation.ts",
-  "apps/api/src/email-content.ts",
-  "apps/api/src/email-ingress.ts",
-  "apps/api/src/email.ts",
-  "apps/api/src/http-workflow.test.ts",
-  "apps/api/src/http.ts",
-  "apps/api/src/identity.ts",
-  "apps/api/src/language.ts",
-  "apps/api/src/operator-email.test.ts",
-  "apps/api/src/operator-email.ts",
-  "apps/api/src/read-receipts.ts",
-  "apps/api/src/session.ts",
-  "apps/api/src/translation-service.ts",
-  "apps/api/src/translation.test.ts",
-  "apps/api/src/workflow-binding.ts",
-  "apps/api/src/workflows/message.ts",
-  "apps/api/src/workflows/translation.ts",
   "apps/native-example/App.tsx",
   "apps/native-example/demo-client.ts",
   "apps/web/scripts/agent-docs.ts",
@@ -83,12 +66,6 @@ const legacyCurlyFiles = [
   "apps/widget/src/demo-api.ts",
   "packages/api-client/src/client.ts",
   "packages/api-client/src/uploads.ts",
-  "packages/conversations/src/repository.ts",
-  "packages/discord/src/format.ts",
-  "packages/discord/src/interactions.test.ts",
-  "packages/discord/src/interactions.ts",
-  "packages/discord/src/languages.ts",
-  "packages/discord/src/rest.ts",
   "packages/paraglide-resources/src/index.test.ts",
   "packages/paraglide-resources/src/index.ts",
   "packages/protocol/src/ids.ts",
@@ -112,8 +89,6 @@ const legacyCurlyFiles = [
   "packages/react/src/widget/unread-replies.test.tsx",
   "packages/react/src/widget/use-reply-status.ts",
   "packages/react/src/widget/use-respondkit.ts",
-  "packages/translation/src/language-name.ts",
-  "packages/workspaces/src/customer-identity.ts",
   "scripts/check-npm-packages.ts",
   "scripts/generate-localizations.ts",
   "scripts/lib/npm-release.mjs",
@@ -123,32 +98,12 @@ const legacyCurlyFiles = [
 ];
 
 const legacyMaxDepthFiles = [
-  "apps/api/scripts/discord-join-operators.ts",
-  "apps/api/scripts/topology.ts",
-  "apps/api/src/agent-api.ts",
-  "apps/api/src/attachments.ts",
-  "apps/api/src/discord-translation.ts",
-  "apps/api/src/http.ts",
-  "apps/api/src/workflows/message.ts",
   "packages/api-client/src/client.ts",
-  "packages/discord/src/languages.ts",
   "packages/paraglide-resources/src/index.ts",
   "packages/react/src/widget/use-respondkit.ts",
 ];
 
-const legacyMaxParamsFiles = [
-  "apps/api/src/translation-service.ts",
-  "apps/api/src/workflows/message.ts",
-];
-
 const legacyNestedTernaryFiles = [
-  "apps/api/src/activity-service.ts",
-  "apps/api/src/agent-migration.test.ts",
-  "apps/api/src/http-workflow.test.ts",
-  "apps/api/src/http.ts",
-  "apps/api/src/workflows/message.ts",
-  "apps/api/src/workflows/translation.ts",
-  "packages/discord/src/rest.test.ts",
   "packages/paraglide-android/src/index.ts",
   "packages/paraglide-resources/src/index.ts",
   "packages/react-native/src/attachment-picker.tsx",
@@ -163,7 +118,6 @@ const legacyNestedTernaryFiles = [
 ];
 
 const legacyOneDeclaratorFiles = [
-  "apps/api/src/read-receipts.test.ts",
   "packages/api-client/src/uploads.ts",
   "packages/react-native/src/files.ts",
 ];
@@ -212,8 +166,16 @@ export default defineConfig({
         rules: { "no-restricted-imports": "off", "project/no-throw": "error" },
       },
       {
+        files: ["apps/api/src/backend/operations/**"],
+        rules: { "no-restricted-imports": ["error", operationsReachTheOutsideThroughServices] },
+      },
+      {
         files: ["apps/api/src/backend/boundary.ts"],
         rules: { "effecttsgo/strict-effect-provide": "off", "project/no-effect-run": "off" },
+      },
+      {
+        files: ["apps/api/src/backend/**/*.test.ts"],
+        rules: { "effecttsgo/strict-effect-provide": "off", "project/no-throw": "off" },
       },
       {
         files: legacyComplexityFiles,
@@ -226,10 +188,6 @@ export default defineConfig({
       {
         files: legacyMaxDepthFiles,
         rules: { "max-depth": "off" },
-      },
-      {
-        files: legacyMaxParamsFiles,
-        rules: { "max-params": "off" },
       },
       {
         files: legacyNestedTernaryFiles,

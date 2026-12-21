@@ -4,7 +4,7 @@ description: Choose a client, connect your inbox, and test the complete support 
 icon: MessageCircleMore
 ---
 
-RespondKit adds in-app support to React, React Native, SwiftUI, and Android Compose apps. Customers talk in your app; your team replies from Discord. The merged implementation also supports email follow-up and file attachments.
+RespondKit adds in-app support to React, React Native, SwiftUI, and Android Compose apps. Customers chat in your app, and your support runner reads threads and sends replies through the inbox-scoped HTTP API. The API also supports unread email follow-up, customer email replies, and file attachments.
 
 ## Choose your starting point
 
@@ -15,23 +15,23 @@ RespondKit adds in-app support to React, React Native, SwiftUI, and Android Comp
 | Add support to a React Native app             | [React Native](/docs/react-native)             |
 | Add support to an existing iOS or Android app | [SwiftUI and Android](/docs/native-clients)    |
 | Recover a customer's history after login      | [Identity and account changes](/docs/identity) |
-| Work through support requests                 | [Discord inbox](/docs/discord-inbox)           |
+| Read threads and reply from a support runner  | [Support agents](/docs/agent-api)              |
 | Integrate using a coding agent                | [Coding-agent guide](/docs/coding-agents)      |
 
 ## What is available
 
-Customer sessions, conversation history, read receipts, local greetings, email capture, native device context, and attachments share one API. Email follows up on unread operator replies after a default ten-minute delay. Incoming email replies return to the same thread. Message translation is optional and operator-requested.
+Customer sessions, conversation history, read receipts, local greetings, email capture, native device context, and attachments share one Worker API backed by D1 and R2. Email follows up on unread replies after a default ten-minute delay, and incoming customer email replies return to the same thread.
 
 **Check the release before installing.** Merging a feature does not publish its npm or Maven package, deploy its database migrations, or configure its email domain. [Release and rollout](/docs/rollout) explains the order and how to test it.
 
-External support runners can list threads, read transcripts, download attachments, and send replies through the inbox-scoped [Support agents](/docs/agent-api) API.
+External support runners can list threads, read transcripts, download attachments, inspect optional PostHog activity, and send replies through the inbox-scoped [Support agents](/docs/agent-api) API.
 
 ## One conversation, multiple channels
 
 1. The client opens a session scoped to your product's inbox.
-2. A customer message appears in that client's transcript and a Discord forum thread.
-3. An operator uses `/reply`. Translation is optional.
-4. The client displays the reply and acknowledges that transcript as read.
+2. A customer message is written atomically to D1 and appears immediately in the transcript.
+3. A support runner reads the thread and posts a reply through `/v1/agent/threads/:id/replies`.
+4. The client displays the reply and acknowledges that transcript cursor as read.
 5. If the reply remains unread and email is configured, the scheduled sender emails it. A read acknowledgement cancels pending delivery.
 
 For text-only access to these same guides, use [the documentation index](/llms.txt), [the complete documentation](/llms-full.txt), or individual Markdown pages linked from the index.
