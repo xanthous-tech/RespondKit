@@ -106,14 +106,6 @@ export function customerEmailPreview(text: string): string {
   return text.replace(/operator\+[a-f0-9]{32}@[a-z0-9.-]+/gi, "[private operator reply address]");
 }
 
-export function formatReplyEmailSubject(inboxName: string, threadId: string): string {
-  return `${inboxName} · Support ${threadId.slice(-8)}`;
-}
-
-export function formatReplyToAddress(token: string, replyDomain: string): string {
-  return `reply+${token}@${replyDomain}`;
-}
-
 export function formatBatchedEmailText(
   rows: readonly { readonly body: string; readonly attachments: string | null }[],
 ): string {

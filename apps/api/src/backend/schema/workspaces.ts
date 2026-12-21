@@ -22,10 +22,8 @@ import type { EmailConfiguration } from "../../domain/config";
 const nowInMilliseconds = sql`(unixepoch() * 1000)`;
 
 export const workspaceStatuses = ["active", "disabled"] as const;
-export type WorkspaceStatus = (typeof workspaceStatuses)[number];
 
 export const inboxStatuses = ["active", "disabled"] as const;
-export type InboxStatus = (typeof inboxStatuses)[number];
 
 export const workspaces = sqliteTable(
   "workspace",
@@ -264,13 +262,4 @@ export const visitorAliases = sqliteTable(
   ],
 );
 
-export type WorkspaceRow = typeof workspaces.$inferSelect;
-export type NewWorkspaceRow = typeof workspaces.$inferInsert;
-export type ProductRow = typeof products.$inferSelect;
-export type NewProductRow = typeof products.$inferInsert;
-export type InboxRow = typeof inboxes.$inferSelect;
-export type NewInboxRow = typeof inboxes.$inferInsert;
-export type AllowedOriginRow = typeof allowedOrigins.$inferSelect;
-export type NewAllowedOriginRow = typeof allowedOrigins.$inferInsert;
 export type VisitorRow = typeof visitors.$inferSelect;
-export type NewVisitorRow = typeof visitors.$inferInsert;

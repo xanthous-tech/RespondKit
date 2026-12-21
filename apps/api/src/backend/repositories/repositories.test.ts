@@ -8,6 +8,7 @@ import type {
   MessageId,
   ThreadId,
   VisitorId,
+  WorkflowInstanceId,
   WorkspaceId,
 } from "@respondkit/protocol";
 import { env } from "cloudflare:test";
@@ -182,16 +183,17 @@ describe("WorkspacesRepo and ConversationsRepo", () => {
           inboxId,
           threadId,
           clientMessageId: "client_message_1" as ClientMessageId,
+          workflowInstanceId: "customer_workflow_1" as WorkflowInstanceId,
           acceptedAt: at(1_000),
           originalText: "Customer message 1",
-          localeHint: "th",
         };
         const created = yield* conversations.createCustomerMessage(input);
         expect(created.inserted).toBe(true);
         expect(created.immutablePayloadMatches).toBe(true);
         expect(created.message).toMatchObject({
           id: input.id,
-          workflowInstanceId: input.id,
+          workflowInstanceId: input.workflowInstanceId,
+          customerVisibleLanguage: null,
           processingStatus: "succeeded",
           customerAvailability: "available",
           operatorProjectionStatus: "not_applicable",
@@ -340,6 +342,7 @@ describe("WorkspacesRepo and ConversationsRepo", () => {
           inboxId,
           threadId,
           clientMessageId: "cmsg_failed" as ClientMessageId,
+          workflowInstanceId: "wf_failed" as WorkflowInstanceId,
           acceptedAt: at(2_000),
           originalText: "Different payload",
         });
@@ -352,6 +355,7 @@ describe("WorkspacesRepo and ConversationsRepo", () => {
           inboxId,
           threadId,
           clientMessageId: "cmsg_failed" as ClientMessageId,
+          workflowInstanceId: "wf_failed" as WorkflowInstanceId,
           acceptedAt: at(2_500),
           originalText: "Retry me",
         });

@@ -1,11 +1,13 @@
 import {
   ClientMessageIdSchema,
   ClientSessionIdSchema,
+  MessageIdSchema,
   ThreadIdSchema,
   VisitorIdSchema,
   type ClientMessageId,
   type ClientThreadId,
   type InboxId,
+  type MessageId,
   type ThreadId,
   type VisitorId,
   type WorkspaceId,
@@ -54,8 +56,10 @@ export async function deriveCustomerId(input: {
 export async function deriveAgentReplyMessageId(input: {
   readonly inboxId: InboxId;
   readonly idempotencyKey: string;
-}): Promise<string> {
-  return `msg_agent_${await sha256Hex(JSON.stringify(["reply/v2", input.inboxId, input.idempotencyKey]))}`;
+}): Promise<MessageId> {
+  return MessageIdSchema.parse(
+    `msg_agent_${await sha256Hex(JSON.stringify(["reply/v2", input.inboxId, input.idempotencyKey]))}`,
+  );
 }
 
 export async function deriveAttachmentId(input: {

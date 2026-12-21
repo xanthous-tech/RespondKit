@@ -24,7 +24,7 @@ import {
   requireOwnedThread,
   type CustomerAuthHeaders,
 } from "./customer-auth";
-import { parseSchema } from "./request-parsing";
+import { parseSchema, type RequestBody } from "./request-parsing";
 
 const resolveVerifiedSessionIdentity = Effect.fn("resolveVerifiedSessionIdentity")(
   function* (input: {
@@ -97,12 +97,12 @@ const resolveVerifiedSessionIdentity = Effect.fn("resolveVerifiedSessionIdentity
 );
 
 export const createClientSession = Effect.fn("createClientSession")(function* (input: {
-  readonly rawBody: unknown;
+  readonly body: RequestBody;
   readonly origin: string | undefined;
   readonly userAgent: string | undefined;
   readonly observedRegion: string | undefined;
 }) {
-  const request = yield* parseSchema(CreateClientSessionRequestV1Schema, input.rawBody);
+  const request = yield* parseSchema(CreateClientSessionRequestV1Schema, yield* input.body);
   const workspaces = yield* WorkspacesRepo;
   const inbox = yield* workspaces.findInboxByPublicId(request.inboxId);
   if (inbox === null) {
@@ -189,10 +189,10 @@ export const getClientContact = Effect.fn("getClientContact")(function* (
 
 export const saveClientContact = Effect.fn("saveClientContact")(function* (
   headers: CustomerAuthHeaders,
-  rawBody: unknown,
+  body: RequestBody,
 ) {
   const auth = yield* authenticateCustomer(headers);
-  const request = yield* parseSchema(SaveContactRequestV1Schema, rawBody);
+  const request = yield* parseSchema(SaveContactRequestV1Schema, yield* body);
   const thread = request.threadId ? yield* requireOwnedThread(auth, request.threadId) : null;
   const visitorIds = [...new Set([auth.visitor.id, ...(thread ? [thread.visitorId] : [])])];
   const workspaces = yield* WorkspacesRepo;

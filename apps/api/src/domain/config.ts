@@ -159,6 +159,3 @@ export const workspaceConfigurationSchema = z.strictObject({
 });
 
 export type VisitorContext = z.infer<typeof visitorContextSchema>;
-export type InboxConfiguration = z.infer<typeof inboxConfigurationSchema>;
-export type ProductConfiguration = z.infer<typeof productConfigurationSchema>;
-export type WorkspaceConfiguration = z.infer<typeof workspaceConfigurationSchema>;

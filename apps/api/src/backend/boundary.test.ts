@@ -4,12 +4,7 @@ import { afterEach, describe, expect, vi } from "vite-plus/test";
 
 import { createTestEnv } from "../../test/fixtures";
 import worker from "../index";
-import {
-  runEnqueueReplyEmail,
-  runHttpWithLayer,
-  runInboundThreadEmail,
-  runScheduledEmailDelivery,
-} from "./boundary";
+import { runHttpWithLayer, runInboundThreadEmail, runScheduledEmailDelivery } from "./boundary";
 import {
   ActivityError,
   AttachmentError,
@@ -100,7 +95,7 @@ describe("Effect HTTP and background boundary", () => {
     );
     expect(unauthorizedOrigin.status).toBe(403);
     expect(unauthorizedOrigin.headers.get("access-control-allow-origin")).toBeNull();
-    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("maps every closed Failure tag to safe ApiErrorResponseV1 responses without leaking causes", async () => {
@@ -181,6 +176,7 @@ describe("Effect HTTP and background boundary", () => {
           surface: "http",
           route: "/v1/threads/:threadId/messages",
           operation: "conversations.insert",
+          cause: ["Error"],
         }),
       ],
       [
@@ -189,9 +185,41 @@ describe("Effect HTTP and background boundary", () => {
           surface: "http",
           route: null,
           operation: null,
+          cause: ["Error"],
         }),
       ],
     ]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(privateSecret);
+  });
+
+  it("says why storage failed without the SQL, its values or the customer's text", async () => {
+    const log = observeErrorLog();
+    const driver = new Error(
+      `D1_ERROR: UNIQUE constraint failed: visitor.email ${privateSecret}: SQLITE_CONSTRAINT`,
+    );
+    const cause = new Error(`Failed query: insert into visitor params: ${privateSecret}`, {
+      cause: driver,
+    });
+    await runHttpWithLayer(
+      { route: "/v1/threads" },
+      () => Effect.fail(new StorageError({ operation: "workspaces.upsertVisitor", cause })),
+      () => Layer.empty,
+    );
+    const crash = await runHttpWithLayer(
+      { route: "/v1/threads" },
+      () =>
+        Effect.sync(function explode() {
+          return (undefined as unknown as { missing: () => Response }).missing();
+        }),
+      () => Layer.empty,
+    );
+    expect(crash.status).toBe(500);
+    const [storage, defect] = log.mock.calls.map(
+      ([line]) => JSON.parse(String(line)) as { cause: string[]; frames?: string[] },
+    );
+    expect(storage?.cause).toEqual(["Error", "Error D1_ERROR SQLITE_CONSTRAINT"]);
+    expect(defect?.cause).toEqual(["TypeError"]);
+    expect(defect?.frames?.length).toBeGreaterThan(0);
     expect(JSON.stringify(log.mock.calls)).not.toContain(privateSecret);
   });
 
@@ -223,6 +251,7 @@ describe("Effect HTTP and background boundary", () => {
           surface: "http",
           route: "/v1/threads",
           operation: "layer.init",
+          cause: ["Error"],
         }),
       ],
     ]);
@@ -262,16 +291,13 @@ describe("Effect HTTP and background boundary", () => {
         retryable: true,
       },
     });
-    expect(log.mock.calls).toEqual([
-      [
-        JSON.stringify({
-          tag: "Defect",
-          surface: "http",
-          route: "/v1/threads",
-          operation: null,
-        }),
-      ],
-    ]);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      tag: "Defect",
+      surface: "http",
+      route: "/v1/threads",
+      operation: null,
+    });
     expect(JSON.stringify(log.mock.calls)).not.toContain(privateSecret);
   });
 
@@ -305,9 +331,6 @@ describe("Effect HTTP and background boundary", () => {
     });
 
     await expect(runScheduledEmailDelivery(brokenEnv)).rejects.toThrow(
-      "RespondKit storage is temporarily unavailable.",
-    );
-    await expect(runEnqueueReplyEmail(brokenEnv, "msg_1")).rejects.toThrow(
       "RespondKit storage is temporarily unavailable.",
     );
     await expect(

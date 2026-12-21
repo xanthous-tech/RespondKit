@@ -2,8 +2,9 @@ import { Cause, Effect, Exit, Layer } from "effect";
 
 import type { Env, IncomingEmail } from "../env";
 import { Defect, type Failure } from "./errors";
+import { logFailure } from "./failure-log";
 import { applyCorsToResponse, failureMessage, failureResponse } from "./failure-response";
-import { deliverPendingEmails, enqueueReplyEmail, receiveThreadEmail } from "./operations/email";
+import { deliverPendingEmails, receiveThreadEmail } from "./operations/email";
 import { AgentRepo } from "./repositories/agent";
 import { AttachmentsRepo } from "./repositories/attachments";
 import { ConversationsRepo } from "./repositories/conversations";
@@ -33,35 +34,7 @@ function requestFailure(cause: Cause.Cause<Failure>): Failure {
   if (reasons.every(Cause.isFailReason) && reasons[0]) {
     return reasons[0].error;
   }
-  return new Defect({ cause });
-}
-
-function safeRoute(route: string | undefined): string | null {
-  if (route === undefined || !/^\/[a-zA-Z0-9/_:*-]{0,120}$/.test(route)) {
-    return null;
-  }
-  return route;
-}
-
-function safeOperation(failure: Failure): string | null {
-  if ("operation" in failure && /^[a-zA-Z0-9._-]{1,64}$/.test(failure.operation)) {
-    return failure.operation;
-  }
-  return null;
-}
-
-function logFailure(
-  failure: Failure,
-  context: { readonly surface: "http" | "scheduled" | "email"; readonly route?: string },
-): void {
-  console.error(
-    JSON.stringify({
-      tag: failure._tag,
-      surface: context.surface,
-      route: safeRoute(context.route),
-      operation: safeOperation(failure),
-    }),
-  );
+  return new Defect({ cause: reasons.find(Cause.isDieReason)?.defect ?? Cause.squash(cause) });
 }
 
 type RunResult<A> =
@@ -179,16 +152,6 @@ export async function runScheduledEmailDelivery(env: Env): Promise<void> {
 export async function runInboundThreadEmail(message: IncomingEmail, env: Env): Promise<void> {
   const result = await run(
     Effect.suspend(() => receiveThreadEmail(message).pipe(Effect.provide(buildBackendLayer(env)))),
-  );
-  if (!result.ok) {
-    logFailure(result.failure, { surface: "email" });
-    return Promise.reject(new Error(failureMessage(result.failure)));
-  }
-}
-
-export async function runEnqueueReplyEmail(env: Env, messageId: string): Promise<void> {
-  const result = await run(
-    Effect.suspend(() => enqueueReplyEmail(messageId).pipe(Effect.provide(buildBackendLayer(env)))),
   );
   if (!result.ok) {
     logFailure(result.failure, { surface: "email" });

@@ -78,16 +78,12 @@ export const httpEndpoints = {
 
   createSession: (request: Request, env: Env) =>
     respondHttp(env, { route: "/v1/client/sessions" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* createClientSession({
-          rawBody,
-          origin: request.headers.get("origin") ?? undefined,
-          userAgent: request.headers.get("user-agent") ?? undefined,
-          observedRegion: cfRegion(request),
-        });
-        return jsonResponse(result, 201);
-      }),
+      createClientSession({
+        body: parseRequestJson(() => request.text()),
+        origin: request.headers.get("origin") ?? undefined,
+        userAgent: request.headers.get("user-agent") ?? undefined,
+        observedRegion: cfRegion(request),
+      }).pipe(Effect.map((body) => jsonResponse(body, 201))),
     ),
 
   getContact: (request: Request, env: Env) =>
@@ -97,11 +93,10 @@ export const httpEndpoints = {
 
   saveContact: (request: Request, env: Env) =>
     respondHttp(env, { route: "/v1/client/contact" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* saveClientContact(customerHeaders(request), rawBody);
-        return jsonResponse(result);
-      }),
+      saveClientContact(
+        customerHeaders(request),
+        parseRequestJson(() => request.text()),
+      ).pipe(Effect.map((body) => jsonResponse(body))),
     ),
 
   logout: (request: Request, env: Env) =>
@@ -125,11 +120,10 @@ export const httpEndpoints = {
 
   createThread: (request: Request, env: Env) =>
     respondHttp(env, { route: "/v1/threads" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* createCustomerThread(customerHeaders(request), rawBody);
-        return jsonResponse(result, 201);
-      }),
+      createCustomerThread(
+        customerHeaders(request),
+        parseRequestJson(() => request.text()),
+      ).pipe(Effect.map((body) => jsonResponse(body, 201))),
     ),
 
   getThread: (request: Request, threadId: string, env: Env) =>
@@ -141,15 +135,11 @@ export const httpEndpoints = {
 
   markThreadRead: (request: Request, threadId: string, env: Env) =>
     respondHttp(env, { route: "/v1/threads/:threadId/read" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* markThreadRead({
-          headers: customerHeaders(request),
-          threadId: threadId as ThreadId,
-          rawBody,
-        });
-        return jsonResponse(result);
-      }),
+      markThreadRead({
+        headers: customerHeaders(request),
+        threadId: threadId as ThreadId,
+        body: parseRequestJson(() => request.text()),
+      }).pipe(Effect.map((body) => jsonResponse(body))),
     ),
 
   listThreadMessages: (request: Request, threadId: string, env: Env) =>
@@ -165,28 +155,20 @@ export const httpEndpoints = {
 
   sendThreadMessage: (request: Request, threadId: string, env: Env) =>
     respondHttp(env, { route: "/v1/threads/:threadId/messages" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* sendThreadMessage({
-          headers: customerHeaders(request),
-          threadId: threadId as ThreadId,
-          rawBody,
-        });
-        return jsonResponse(result.body, result.status);
-      }),
+      sendThreadMessage({
+        headers: customerHeaders(request),
+        threadId: threadId as ThreadId,
+        body: parseRequestJson(() => request.text()),
+      }).pipe(Effect.map((result) => jsonResponse(result.body, result.status))),
     ),
 
   createAttachment: (request: Request, env: Env) =>
     respondHttp(env, { route: "/v1/attachments" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text());
-        const result = yield* createAttachmentUpload({
-          headers: customerHeaders(request),
-          rawBody,
-          requestUrl: request.url,
-        });
-        return jsonResponse(result);
-      }),
+      createAttachmentUpload({
+        headers: customerHeaders(request),
+        body: parseRequestJson(() => request.text()),
+        requestUrl: request.url,
+      }).pipe(Effect.map((body) => jsonResponse(body))),
     ),
 
   uploadAttachmentPart: (request: Request, id: string, part: string, env: Env) =>
@@ -248,19 +230,15 @@ export const httpEndpoints = {
 
   postAgentReply: (request: Request, threadId: string, env: Env) =>
     respondHttp(env, { route: "/v1/agent/threads/:id/replies", cacheControl: "no-store" }, () =>
-      Effect.gen(function* () {
-        const rawBody = yield* parseRequestJson(() => request.text(), {
+      postAgentReply({
+        authorization: authorizationHeader(request),
+        threadId: threadId as ThreadId,
+        body: parseRequestJson(() => request.text(), {
           maxLength: 32_000,
           invalidMessage: "Invalid JSON",
           tooLargeMessage: "Request is too large",
-        });
-        const result = yield* postAgentReply({
-          authorization: authorizationHeader(request),
-          threadId: threadId as ThreadId,
-          rawBody,
-        });
-        return jsonResponse(result, 202);
-      }),
+        }),
+      }).pipe(Effect.map((body) => jsonResponse(body, 202))),
     ),
 
   downloadAgentAttachment: (request: Request, threadId: string, attachmentId: string, env: Env) =>

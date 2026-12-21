@@ -247,7 +247,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
       name: string;
     }>()
   ).results.map((r) => r.name);
-  expect(remainingTriggers).toEqual(["cancel_read_emails"]);
+  expect(remainingTriggers).toEqual(["cancel_read_emails", "track_available_message"]);
 
   const attachmentIndexes = (
     await env.DB.prepare("PRAGMA index_list(attachment)").all<{ name: string }>()
@@ -611,7 +611,7 @@ it("promotes untranslated in-flight messages, fails translated in-flight replies
   expect(openThread).toEqual({
     latest_reply_cursor: agentEntry!.row_id,
     last_customer_at: 2200,
-    last_operator_at: 2400,
+    last_operator_at: 2300,
     last_agent_at: 2600,
     last_activity_at: 2600,
     updated_at: 2600,

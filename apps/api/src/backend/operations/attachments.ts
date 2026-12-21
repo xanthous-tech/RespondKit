@@ -20,7 +20,7 @@ import { Conflict, InvalidRequest, NotFound } from "../errors";
 import { AttachmentsRepo, type AttachmentRow } from "../repositories/attachments";
 import { AttachmentsStore } from "../services/attachments-store";
 import { authenticateCustomer, type CustomerAuthHeaders } from "./customer-auth";
-import { parseSchema } from "./request-parsing";
+import { parseSchema, type RequestBody } from "./request-parsing";
 
 const partNumberSchema = z.coerce.number().int().min(1).max(10_000);
 const downloadTokenSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -69,11 +69,11 @@ const finalizeUploadObject = Effect.fn("finalizeUploadObject")(function* (row: A
 
 export const createAttachmentUpload = Effect.fn("createAttachmentUpload")(function* (input: {
   readonly headers: CustomerAuthHeaders;
-  readonly rawBody: unknown;
+  readonly body: RequestBody;
   readonly requestUrl: string;
 }) {
   const { claims: scope } = yield* authenticateCustomer(input.headers);
-  const request = yield* parseSchema(CreateUploadRequestSchema, input.rawBody);
+  const request = yield* parseSchema(CreateUploadRequestSchema, yield* input.body);
   const id = yield* Effect.promise(() =>
     deriveAttachmentId({
       workspaceId: scope.workspaceId,

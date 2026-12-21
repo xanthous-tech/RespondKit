@@ -3,6 +3,13 @@ import { Hono } from "hono";
 import { httpEndpoints } from "./backend/endpoints";
 import type { Env } from "./env";
 
+const customerPaths = [
+  "/v1/client/*",
+  "/v1/threads/*",
+  "/v1/thread-statuses",
+  "/v1/attachments/*",
+] as const;
+
 export function createHttpApp() {
   const app = new Hono<{ Bindings: Env }>();
 
@@ -13,7 +20,9 @@ export function createHttpApp() {
     }),
   );
 
-  app.options("/v1/*", (context) => httpEndpoints.corsPreflight(context.req.raw, context.env));
+  for (const path of customerPaths) {
+    app.options(path, (context) => httpEndpoints.corsPreflight(context.req.raw, context.env));
+  }
 
   app.post("/v1/client/sessions", (context) =>
     httpEndpoints.createSession(context.req.raw, context.env),
