@@ -3,9 +3,9 @@ import {
   ArrowRightIcon,
   BotIcon,
   CheckIcon,
-  LanguagesIcon,
+  MailIcon,
   MessageCircleMoreIcon,
-  MessagesSquareIcon,
+  PaperclipIcon,
   type LucideIcon,
 } from "lucide-react";
 
@@ -28,19 +28,19 @@ const features: ReadonlyArray<{
     description: "Add support chat to React, React Native, SwiftUI, and Android Compose apps.",
   },
   {
-    icon: LanguagesIcon,
-    title: "Optional translation",
-    description: "Request translations when you need help reading or replying in another language.",
-  },
-  {
-    icon: MessagesSquareIcon,
-    title: "Discord inbox",
-    description: "Run every conversation as a Discord thread with simple operator commands.",
-  },
-  {
     icon: BotIcon,
-    title: "Guides for coding agents",
-    description: "Integrate a client using shared Markdown guides, API contracts, and test steps.",
+    title: "Support Agent API",
+    description: "List threads, read transcripts, inspect PostHog activity, and reply over HTTP.",
+  },
+  {
+    icon: MailIcon,
+    title: "Unread email follow-up",
+    description: "Email unread replies after a delay and route customer email replies back in.",
+  },
+  {
+    icon: PaperclipIcon,
+    title: "Private R2 attachments",
+    description: "Stream multi-file uploads directly to R2 with capability download links.",
   },
 ];
 
@@ -116,8 +116,8 @@ function Hero() {
             Customer support that fits your stack.
           </h1>
           <p className="max-w-xl text-lg leading-8 text-muted-foreground">
-            An open-core support toolkit for web and mobile, with Discord operations, optional
-            translation, email follow-up, and file attachments.
+            An open-core support toolkit for web and mobile, with an inbox-scoped Agent API, unread
+            email follow-up, and file attachments.
           </p>
           <div className="flex flex-wrap gap-3">
             <Link to="/docs/$" params={{ _splat: "" }} className={buttonVariants({ size: "lg" })}>
@@ -176,7 +176,7 @@ function IntegrationSection() {
             <h2 className="text-3xl font-semibold tracking-tight">Integrates in minutes</h2>
             <p className="mt-4 max-w-md leading-7 text-muted-foreground">
               Add the widget to your app, pass the customer context you already have, and connect
-              the inbox to Discord.
+              your support runner through the Agent API.
             </p>
           </div>
           <ul className="flex flex-col gap-3 text-sm">

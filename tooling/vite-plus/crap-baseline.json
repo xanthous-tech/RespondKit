@@ -1,0 +1,7 @@
+{
+  "threshold": 20,
+  "packages": {
+    "packages/protocol": {},
+    "apps/api": {}
+  }
+}

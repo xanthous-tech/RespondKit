@@ -19,7 +19,7 @@ export const Route = createRootRoute({
       {
         name: "description",
         content:
-          "Customer support for web and mobile with Discord operations, optional translation, email follow-up, and file attachments.",
+          "Customer support for web and mobile with an inbox-scoped Agent API, unread email follow-up, and file attachments.",
       },
     ],
     links: [

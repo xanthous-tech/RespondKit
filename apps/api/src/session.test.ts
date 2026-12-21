@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { createAnonymousSession, readBearerToken, verifyAnonymousSession } from "./session";
+import { createAnonymousSession, readBearerToken, verifyAnonymousSession } from "./domain/session";
 
 const signingKey = "test-session-signing-key-that-is-separate";
 const now = new Date("2026-08-25T12:00:00.000Z");

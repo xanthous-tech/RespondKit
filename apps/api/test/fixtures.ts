@@ -1,4 +1,3 @@
-import { createDiscordCorrelationMarker } from "@respondkit/discord";
 import {
   CreateClientSessionResponseV1Schema,
   CreateThreadResponseV1Schema,
@@ -16,28 +15,12 @@ export const TEST_TOPOLOGY = {
   workspaceId: "workspace_test",
   productId: "product_test",
   inboxId: "inbox_public_test",
-  integrationId: "discord_integration_test",
-  applicationId: "100000000000000002",
-  guildId: "100000000000000003",
-  forumChannelId: "100000000000000005",
-  discordThreadId: "100000000000000004",
-  operatorId: "100000000000000006",
-  operatorRoleId: "100000000000000007",
 } as const;
 
 export function createTestEnv(overrides: Partial<Env> = {}): Env {
   return {
     DB: env.DB,
-    TRANSLATION_WORKFLOW: env.TRANSLATION_WORKFLOW,
-    TRANSLATION_ENABLED_INBOXES: JSON.stringify([TEST_TOPOLOGY.inboxId]),
-    MESSAGE_WORKFLOW: env.MESSAGE_WORKFLOW,
     ENVIRONMENT: "test",
-    GEMINI_MODEL: "gemini-3.1-flash-lite-preview",
-    DISCORD_API_BASE_URL: "https://discord.invalid/api/v10",
-    GEMINI_API_KEY: "test-only",
-    DISCORD_BOT_TOKEN: "test-only",
-    DISCORD_APPLICATION_ID: TEST_TOPOLOGY.applicationId,
-    DISCORD_PUBLIC_KEY: "00".repeat(32),
     SESSION_SIGNING_KEY: "test-only-session-signing-key",
     ...overrides,
   };
@@ -85,30 +68,6 @@ export async function seedTopology(database: D1Database = env.DB): Promise<void>
         TEST_TOPOLOGY.workspaceId,
         TEST_TOPOLOGY.inboxId,
         TEST_ORIGIN,
-        timestamp,
-      ),
-    database
-      .prepare(
-        "insert into discord_integration (id, workspace_id, inbox_id, application_id, guild_id, forum_channel_id, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .bind(
-        TEST_TOPOLOGY.integrationId,
-        TEST_TOPOLOGY.workspaceId,
-        TEST_TOPOLOGY.inboxId,
-        TEST_TOPOLOGY.applicationId,
-        TEST_TOPOLOGY.guildId,
-        TEST_TOPOLOGY.forumChannelId,
-        timestamp,
-        timestamp,
-      ),
-    database
-      .prepare(
-        "insert into discord_operator_allowlist (integration_id, workspace_id, principal_type, principal_id, created_at) values (?, ?, 'role', ?, ?)",
-      )
-      .bind(
-        TEST_TOPOLOGY.integrationId,
-        TEST_TOPOLOGY.workspaceId,
-        TEST_TOPOLOGY.operatorRoleId,
         timestamp,
       ),
   ]);
@@ -160,31 +119,4 @@ export async function createCustomerFixture(input?: {
   );
   const thread = CreateThreadResponseV1Schema.parse(await threadResponse.json()).thread;
   return { sessionToken: session.token, threadId: thread.id };
-}
-
-export async function seedReadyDiscordThread(
-  threadId: ThreadId,
-  database: D1Database = env.DB,
-): Promise<void> {
-  const timestamp = Date.now();
-  await database
-    .prepare(
-      "insert into discord_thread (thread_id, workspace_id, inbox_id, integration_id, discord_thread_id, state, claim_owner, claim_expires_at, correlation_marker, created_at, updated_at) values (?, ?, ?, ?, ?, 'ready', null, null, ?, ?, ?)",
-    )
-    .bind(
-      threadId,
-      TEST_TOPOLOGY.workspaceId,
-      TEST_TOPOLOGY.inboxId,
-      TEST_TOPOLOGY.integrationId,
-      TEST_TOPOLOGY.discordThreadId,
-      createDiscordCorrelationMarker(threadId),
-      timestamp,
-      timestamp,
-    )
-    .run();
-}
-
-export function snowflakeAt(milliseconds = Date.now(), increment = 0n): string {
-  const discordEpoch = 1_420_070_400_000n;
-  return (((BigInt(milliseconds) - discordEpoch) << 22n) + increment).toString();
 }

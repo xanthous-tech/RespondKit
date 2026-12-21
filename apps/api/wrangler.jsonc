@@ -10,9 +10,6 @@
   "vars": {
     "ENVIRONMENT": "development",
     "POSTHOG_ACTIVITY_INBOXES": "{}",
-    "GEMINI_MODEL": "gemini-3.1-flash-lite",
-    "TRANSLATION_ENABLED_INBOXES": "[]",
-    "DISCORD_API_BASE_URL": "https://discord.com/api/v10",
   },
   "d1_databases": [
     {
@@ -28,18 +25,6 @@
       "bucket_name": "respondkit-attachments",
     },
   ],
-  "workflows": [
-    {
-      "name": "respondkit-translation",
-      "binding": "TRANSLATION_WORKFLOW",
-      "class_name": "TranslationWorkflow",
-    },
-    {
-      "name": "respondkit-message",
-      "binding": "MESSAGE_WORKFLOW",
-      "class_name": "MessageWorkflow",
-    },
-  ],
   "env": {
     "staging": {
       "name": "respondkit-api-staging",
@@ -53,9 +38,6 @@
       "vars": {
         "ENVIRONMENT": "staging",
         "POSTHOG_ACTIVITY_INBOXES": "{\"inbox_captioner_public\":{\"host\":\"https://eu.posthog.com\",\"projectId\":57374,\"endpoint\":\"respondkit_customer_activity_v1\",\"version\":2}}",
-        "GEMINI_MODEL": "gemini-3.1-flash-lite",
-        "TRANSLATION_ENABLED_INBOXES": "[\"inbox_respondkit_test\",\"inbox_captioner_public\",\"inbox_receiptgenie_public\"]",
-        "DISCORD_API_BASE_URL": "https://discord.com/api/v10",
       },
       "d1_databases": [
         {
@@ -69,18 +51,6 @@
         {
           "binding": "ATTACHMENTS",
           "bucket_name": "respondkit-attachments-staging",
-        },
-      ],
-      "workflows": [
-        {
-          "name": "respondkit-translation-staging",
-          "binding": "TRANSLATION_WORKFLOW",
-          "class_name": "TranslationWorkflow",
-        },
-        {
-          "name": "respondkit-message-staging",
-          "binding": "MESSAGE_WORKFLOW",
-          "class_name": "MessageWorkflow",
         },
       ],
     },
