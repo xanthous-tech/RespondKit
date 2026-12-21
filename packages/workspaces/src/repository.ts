@@ -1,10 +1,18 @@
-import type { InboxId, InstallationId, VisitorId, WorkspaceId } from "@respondkit/protocol";
-import { and, eq, inArray } from "drizzle-orm";
+import type { InboxId, VisitorId, WorkspaceId } from "@respondkit/protocol";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 
 import type { VisitorContext } from "./config";
 import { originAllowlistCandidates } from "./config";
-import { allowedOrigins, inboxes, products, visitors, workspaces, type VisitorRow } from "./schema";
+import {
+  allowedOrigins,
+  inboxes,
+  products,
+  visitorCustomers,
+  visitors,
+  workspaces,
+  type VisitorRow,
+} from "./schema";
 
 export interface InboxContext {
   readonly workspaceId: WorkspaceId;
@@ -16,6 +24,13 @@ export interface InboxContext {
   readonly inboxId: InboxId;
   readonly inboxName: string;
   readonly defaultLocale: string | null;
+}
+
+export interface CustomerAuthContext {
+  readonly inbox: InboxContext;
+  readonly originAllowed: boolean;
+  readonly visitor: VisitorRow | null;
+  readonly customerId: string | null;
 }
 
 export interface UpsertVisitorInput extends VisitorContext {
@@ -32,7 +47,6 @@ export class VisitorIdentityConflictError extends Error {
   }
 }
 
-/** Resolves the public inbox selector embedded by the customer widget. */
 export async function findInboxByPublicId(
   db: DrizzleD1Database,
   inboxId: InboxId,
@@ -63,12 +77,34 @@ export async function findInboxByPublicId(
   return result ?? null;
 }
 
-export async function findInboxById(
+export async function findCustomerAuthContext(
   db: DrizzleD1Database,
-  workspaceId: WorkspaceId,
-  inboxId: InboxId,
-): Promise<InboxContext | null> {
-  const [result] = await db
+  input: {
+    readonly workspaceId: WorkspaceId;
+    readonly inboxId: InboxId;
+    readonly visitorId: VisitorId;
+    readonly origin: string | null;
+  },
+): Promise<CustomerAuthContext | null> {
+  let candidates: readonly string[] = [];
+  if (input.origin !== null) {
+    try {
+      candidates = originAllowlistCandidates(input.origin);
+    } catch {
+      candidates = [];
+    }
+  }
+
+  const originJoinCondition =
+    candidates.length > 0
+      ? and(
+          eq(allowedOrigins.workspaceId, inboxes.workspaceId),
+          eq(allowedOrigins.inboxId, inboxes.id),
+          inArray(allowedOrigins.origin, candidates),
+        )
+      : sql`0`;
+
+  const [row] = await db
     .select({
       workspaceId: workspaces.id,
       workspaceSlug: workspaces.slug,
@@ -79,6 +115,9 @@ export async function findInboxById(
       inboxId: inboxes.id,
       inboxName: inboxes.name,
       defaultLocale: inboxes.defaultLocale,
+      allowedOriginId: allowedOrigins.id,
+      visitor: visitors,
+      customerId: visitorCustomers.customerId,
     })
     .from(inboxes)
     .innerJoin(
@@ -86,17 +125,53 @@ export async function findInboxById(
       and(eq(products.id, inboxes.productId), eq(products.workspaceId, inboxes.workspaceId)),
     )
     .innerJoin(workspaces, eq(workspaces.id, inboxes.workspaceId))
+    .leftJoin(allowedOrigins, originJoinCondition)
+    .leftJoin(
+      visitors,
+      and(
+        eq(visitors.id, input.visitorId),
+        eq(visitors.workspaceId, inboxes.workspaceId),
+        eq(visitors.inboxId, inboxes.id),
+      ),
+    )
+    .leftJoin(
+      visitorCustomers,
+      and(
+        eq(visitorCustomers.visitorId, visitors.id),
+        eq(visitorCustomers.workspaceId, inboxes.workspaceId),
+        eq(visitorCustomers.inboxId, inboxes.id),
+      ),
+    )
     .where(
       and(
-        eq(inboxes.id, inboxId),
-        eq(inboxes.workspaceId, workspaceId),
+        eq(inboxes.id, input.inboxId),
+        eq(inboxes.workspaceId, input.workspaceId),
         eq(inboxes.status, "active"),
         eq(workspaces.status, "active"),
       ),
     )
     .limit(1);
 
-  return result ?? null;
+  if (row === undefined) {
+    return null;
+  }
+
+  return {
+    inbox: {
+      workspaceId: row.workspaceId,
+      workspaceSlug: row.workspaceSlug,
+      workspaceName: row.workspaceName,
+      productId: row.productId,
+      productSlug: row.productSlug,
+      productName: row.productName,
+      inboxId: row.inboxId,
+      inboxName: row.inboxName,
+      defaultLocale: row.defaultLocale,
+    },
+    originAllowed: row.allowedOriginId !== null,
+    visitor: row.visitor,
+    customerId: row.customerId,
+  };
 }
 
 export async function isOriginAllowed(
@@ -130,52 +205,6 @@ export async function isOriginAllowed(
   return match !== undefined;
 }
 
-export async function findVisitorById(
-  db: DrizzleD1Database,
-  input: {
-    readonly workspaceId: WorkspaceId;
-    readonly inboxId: InboxId;
-    readonly visitorId: VisitorId;
-  },
-): Promise<VisitorRow | null> {
-  const [visitor] = await db
-    .select()
-    .from(visitors)
-    .where(
-      and(
-        eq(visitors.id, input.visitorId),
-        eq(visitors.workspaceId, input.workspaceId),
-        eq(visitors.inboxId, input.inboxId),
-      ),
-    )
-    .limit(1);
-
-  return visitor ?? null;
-}
-
-export async function findVisitorByInstallationId(
-  db: DrizzleD1Database,
-  input: {
-    readonly workspaceId: WorkspaceId;
-    readonly inboxId: InboxId;
-    readonly installationId: InstallationId;
-  },
-): Promise<VisitorRow | null> {
-  const [visitor] = await db
-    .select()
-    .from(visitors)
-    .where(
-      and(
-        eq(visitors.workspaceId, input.workspaceId),
-        eq(visitors.inboxId, input.inboxId),
-        eq(visitors.installationId, input.installationId),
-      ),
-    )
-    .limit(1);
-
-  return visitor ?? null;
-}
-
 export async function upsertVisitor(
   db: DrizzleD1Database,
   input: UpsertVisitorInput,
@@ -198,9 +227,6 @@ export async function upsertVisitor(
     ...(input.metadata !== undefined && { metadata: input.metadata }),
   };
 
-  // Client-supplied user IDs are advisory until a product backend signs them.
-  // Only the opaque browser installation (and its deterministic visitor ID)
-  // may resume an anonymous transcript.
   const canonicalIdentityMatch = and(
     eq(visitors.id, input.id),
     eq(visitors.installationId, input.installationId),

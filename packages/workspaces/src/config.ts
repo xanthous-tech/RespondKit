@@ -105,23 +105,20 @@ export const visitorContextSchema = z.strictObject({
   metadata: metadataSchema.optional(),
 });
 
-export const emailConfigurationSchema = z.strictObject({
-  from: z.email(),
-  name: z
-    .string()
-    .trim()
-    .min(1)
-    .max(100)
-    .regex(/^[^\r\n]+$/),
-  replyDomain: z.string().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/),
-  unreadDelaySeconds: z.number().int().positive().default(600),
-  operator: z
-    .strictObject({
-      forwardTo: z.email().transform((value) => value.toLowerCase()),
-      allowedReplyFrom: z.array(z.email().transform((value) => value.toLowerCase())).min(1),
-    })
-    .optional(),
-});
+export const emailConfigurationSchema = z
+  .strictObject({
+    from: z.email(),
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .regex(/^[^\r\n]+$/),
+    replyDomain: z.string().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/),
+    unreadDelaySeconds: z.number().int().positive().default(600),
+    operator: z.unknown().optional(),
+  })
+  .transform(({ operator: _operator, ...config }) => config);
 export type EmailConfiguration = z.infer<typeof emailConfigurationSchema>;
 
 export const inboxConfigurationSchema = z.strictObject({

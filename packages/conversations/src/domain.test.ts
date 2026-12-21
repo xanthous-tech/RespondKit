@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { sortMessagesForDisplay, toCustomerMessageState, toMessageBusinessStatus } from "./domain";
+import { sortMessagesForDisplay, toCustomerMessageState } from "./domain";
 
 describe("toCustomerMessageState", () => {
-  it("keeps a published operator reply available after its audit fails", () => {
+  it("keeps a published operator reply available even if legacy audit status failed", () => {
     const message = {
       direction: "operator_to_customer",
       customerAvailability: "available",
@@ -12,10 +12,9 @@ describe("toCustomerMessageState", () => {
     } as const;
 
     expect(toCustomerMessageState(message)).toBe("available");
-    expect(toMessageBusinessStatus(message)).toBe("audit_failed");
   });
 
-  it("does not expose a failed outgoing translation", () => {
+  it("reports a failed outgoing reply as failed", () => {
     const message = {
       direction: "operator_to_customer",
       customerAvailability: "not_available",
@@ -24,19 +23,26 @@ describe("toCustomerMessageState", () => {
     } as const;
 
     expect(toCustomerMessageState(message)).toBe("failed");
-    expect(toMessageBusinessStatus(message)).toBe("not_available");
   });
 
-  it("reports a failed customer-to-operator projection as failed", () => {
-    const message = {
-      direction: "customer_to_operator",
-      customerAvailability: "available",
-      processingStatus: "failed",
-      discordAuditStatus: "not_applicable",
-    } as const;
+  it("reports a succeeded customer message as available and a processing one as processing", () => {
+    expect(
+      toCustomerMessageState({
+        direction: "customer_to_operator",
+        customerAvailability: "available",
+        processingStatus: "succeeded",
+        discordAuditStatus: "not_applicable",
+      }),
+    ).toBe("available");
 
-    expect(toCustomerMessageState(message)).toBe("failed");
-    expect(toMessageBusinessStatus(message)).toBe("failed");
+    expect(
+      toCustomerMessageState({
+        direction: "customer_to_operator",
+        customerAvailability: "available",
+        processingStatus: "processing",
+        discordAuditStatus: "not_applicable",
+      }),
+    ).toBe("processing");
   });
 });
 

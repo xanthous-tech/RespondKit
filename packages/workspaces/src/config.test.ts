@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   allowedOriginConfigSchema,
+  emailConfigurationSchema,
   normalizeAllowedOrigin,
   normalizeOrigin,
   originAllowlistCandidates,
@@ -109,5 +110,35 @@ describe("visitor context", () => {
     });
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe("emailConfigurationSchema", () => {
+  it("ignores legacy operator settings while rejecting other unknown properties", () => {
+    const parsed = emailConfigurationSchema.parse({
+      from: "support@example.com",
+      name: "Example Support",
+      replyDomain: "reply.example.com",
+      operator: {
+        forwardTo: "owner@example.net",
+        allowedReplyFrom: ["owner@example.net"],
+      },
+    });
+
+    expect(parsed).toEqual({
+      from: "support@example.com",
+      name: "Example Support",
+      replyDomain: "reply.example.com",
+      unreadDelaySeconds: 600,
+    });
+
+    expect(
+      emailConfigurationSchema.safeParse({
+        from: "support@example.com",
+        name: "Example Support",
+        replyDomain: "reply.example.com",
+        unexpected: true,
+      }).success,
+    ).toBe(false);
   });
 });

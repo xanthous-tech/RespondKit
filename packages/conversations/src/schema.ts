@@ -69,6 +69,7 @@ export const threads = sqliteTable(
     clientThreadId: text("client_thread_id").$type<ClientThreadId>().notNull(),
     status: text("status", { enum: threadStatuses }).notNull().default("open"),
     customerReadCursor: integer("customer_read_cursor").notNull().default(0),
+    latestReplyCursor: integer("latest_reply_cursor").notNull().default(0),
     customerLanguage: text("customer_language"),
     customerLanguageUpdatedAt: integer("customer_language_updated_at", {
       mode: "timestamp_ms",
@@ -78,6 +79,9 @@ export const threads = sqliteTable(
     lastActivityAt: integer("last_activity_at", { mode: "timestamp_ms" })
       .notNull()
       .default(nowInMilliseconds),
+    lastCustomerAt: integer("last_customer_at", { mode: "timestamp_ms" }),
+    lastOperatorAt: integer("last_operator_at", { mode: "timestamp_ms" }),
+    lastAgentAt: integer("last_agent_at", { mode: "timestamp_ms" }),
     closedAt: integer("closed_at", { mode: "timestamp_ms" }),
   },
   (table) => [

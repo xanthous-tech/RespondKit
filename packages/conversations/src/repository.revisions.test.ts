@@ -1,10 +1,11 @@
 import type {
   ClientMessageId,
+  ClientThreadId,
   Cursor,
   InboxId,
   MessageId,
   ThreadId,
-  WorkflowInstanceId,
+  VisitorId,
   WorkspaceId,
 } from "@respondkit/protocol";
 import { DatabaseSync } from "node:sqlite";
@@ -17,15 +18,19 @@ import {
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
-  acceptCustomerIngress,
+  acknowledgeCustomerRead,
+  createCustomerMessage,
+  createThread,
+  findOwnedThread,
+  findThreadById,
   listCustomerMessages,
-  markCustomerMessageProjected,
-  recordTerminalFailure,
-  reopenMessageForRetry,
+  listCustomerThreads,
+  listCustomerThreadStatuses,
 } from "./repository";
 
 const workspaceId = "workspace_1" as WorkspaceId;
 const inboxId = "inbox_1" as InboxId;
+const visitorId = "visitor_1" as VisitorId;
 const threadId = "thread_1" as ThreadId;
 
 const openDatabases: DatabaseSync[] = [];
@@ -36,17 +41,38 @@ afterEach(() => {
   }
 });
 
-function createTestDatabase(): DrizzleD1Database {
+function createTestDatabase(): { db: DrizzleD1Database; sqlite: DatabaseSync } {
   const database = new DatabaseSync(":memory:");
   openDatabases.push(database);
   database.exec(`
+    create table visitor_customer (
+      visitor_id text primary key not null,
+      customer_id text not null,
+      workspace_id text not null,
+      inbox_id text not null,
+      linked_at integer not null
+    );
     create table thread (
       id text primary key not null,
       workspace_id text not null,
       inbox_id text not null,
+      visitor_id text not null,
+      client_thread_id text not null,
+      status text default 'open' not null,
+      customer_read_cursor integer default 0 not null,
+      latest_reply_cursor integer default 0 not null,
+      customer_language text,
+      customer_language_updated_at integer,
+      created_at integer not null,
+      updated_at integer not null,
       last_activity_at integer not null,
-      updated_at integer not null
+      last_customer_at integer,
+      last_operator_at integer,
+      last_agent_at integer,
+      closed_at integer
     );
+    create unique index thread_client_id_visitor_uq
+      on thread (workspace_id, inbox_id, visitor_id, client_thread_id);
     create table message (
       row_id integer primary key autoincrement not null,
       id text not null,
@@ -93,8 +119,6 @@ function createTestDatabase(): DrizzleD1Database {
     );
     create unique index customer_transcript_entry_revision_uq
       on customer_transcript_entry (message_id, processing_generation, event_kind);
-    insert into thread (id, workspace_id, inbox_id, last_activity_at, updated_at)
-      values ('thread_1', 'workspace_1', 'inbox_1', 0, 0);
   `);
 
   const prepare = (sql: string, rowMode?: "array" | "object") => {
@@ -134,184 +158,163 @@ function createTestDatabase(): DrizzleD1Database {
     },
   };
 
-  return drizzle(executors, { codecs: d1Codecs }) as unknown as DrizzleD1Database;
-}
-
-function customerIngress(messageNumber: number, acceptedAt: Date) {
   return {
-    id: `message_${messageNumber}` as MessageId,
-    workspaceId,
-    inboxId,
-    threadId,
-    clientMessageId: `client_message_${messageNumber}` as ClientMessageId,
-    workflowInstanceId: `workflow_${messageNumber}` as WorkflowInstanceId,
-    acceptedAt,
-    originalText: `Customer message ${messageNumber}`,
-    localeHint: "th",
+    db: drizzle(executors, { codecs: d1Codecs }) as unknown as DrizzleD1Database,
+    sqlite: database,
   };
 }
 
-describe("customer transcript revisions", () => {
-  it("emits processing at ingress and the same message ID as available at a later cursor", async () => {
-    const db = createTestDatabase();
-    const ingress = customerIngress(1, new Date(1_000));
+describe("conversations repository", () => {
+  it("writes customer messages immediately available, updates thread timestamps, and deduplicates replays", async () => {
+    const { db } = createTestDatabase();
+    await createThread(db, {
+      id: threadId,
+      workspaceId,
+      inboxId,
+      visitorId,
+      clientThreadId: "client_thread_1" as ClientThreadId,
+      createdAt: new Date(500),
+    });
 
-    const accepted = await acceptCustomerIngress(db, ingress);
-    expect(accepted.immutablePayloadMatches).toBe(true);
-    const processingPage = await listCustomerMessages(db, {
+    const input = {
+      id: "message_1" as MessageId,
       workspaceId,
       inboxId,
       threadId,
+      clientMessageId: "client_message_1" as ClientMessageId,
+      acceptedAt: new Date(1_000),
+      originalText: "Customer message 1",
+      localeHint: "th",
+    };
+
+    const created = await createCustomerMessage(db, input);
+    expect(created.inserted).toBe(true);
+    expect(created.immutablePayloadMatches).toBe(true);
+    expect(created.message).toMatchObject({
+      id: input.id,
+      workflowInstanceId: input.id,
+      processingStatus: "succeeded",
+      customerAvailability: "available",
+      operatorProjectionStatus: "not_applicable",
+      discordAuditStatus: "not_applicable",
+      customerVisibleText: "Customer message 1",
+      operatorVisibleText: "Customer message 1",
     });
-    expect(processingPage.messages).toEqual([
-      expect.objectContaining({ id: ingress.id, state: "processing" }),
+
+    const threadAfter = await findThreadById(db, { workspaceId, inboxId, threadId });
+    expect(threadAfter?.lastCustomerAt).toEqual(new Date(1_000));
+    expect(threadAfter?.lastActivityAt).toEqual(new Date(1_000));
+
+    const firstPage = await listCustomerMessages(db, { workspaceId, inboxId, threadId });
+    expect(firstPage.messages).toEqual([
+      expect.objectContaining({ id: input.id, state: "available", text: "Customer message 1" }),
     ]);
 
-    const replay = await acceptCustomerIngress(db, {
-      ...ingress,
+    const replay = await createCustomerMessage(db, {
+      ...input,
       acceptedAt: new Date(99_000),
     });
+    expect(replay.inserted).toBe(false);
     expect(replay.immutablePayloadMatches).toBe(true);
-    expect(replay.message.acceptedAt).toEqual(ingress.acceptedAt);
-    await expect(
-      listCustomerMessages(db, {
-        workspaceId,
-        inboxId,
-        threadId,
-        after: processingPage.nextCursor,
-      }),
-    ).resolves.toMatchObject({ messages: [] });
+    expect(replay.message.acceptedAt).toEqual(input.acceptedAt);
 
-    await markCustomerMessageProjected(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      messageId: ingress.id,
-      generation: 1,
-      transitionedAt: new Date(2_000),
+    const conflict = await createCustomerMessage(db, {
+      ...input,
+      originalText: "Mutated text",
     });
-    const availablePage = await listCustomerMessages(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      after: processingPage.nextCursor,
-    });
-    expect(availablePage.messages).toEqual([
-      expect.objectContaining({ id: ingress.id, state: "available" }),
-    ]);
-    expect(availablePage.nextCursor).not.toBe(processingPage.nextCursor);
+    expect(conflict.inserted).toBe(false);
+    expect(conflict.immutablePayloadMatches).toBe(false);
 
-    await markCustomerMessageProjected(db, {
+    const afterFirst = await listCustomerMessages(db, {
       workspaceId,
       inboxId,
       threadId,
-      messageId: ingress.id,
-      generation: 1,
-      transitionedAt: new Date(2_000),
+      after: firstPage.nextCursor,
     });
-    await expect(
-      listCustomerMessages(db, {
-        workspaceId,
-        inboxId,
-        threadId,
-        after: availablePage.nextCursor,
-      }),
-    ).resolves.toMatchObject({ messages: [] });
+    expect(afterFirst.messages).toEqual([]);
   });
 
-  it("emits failed and retry-processing revisions once per processing generation", async () => {
-    const db = createTestDatabase();
-    const ingress = customerIngress(2, new Date(1_000));
-    await acceptCustomerIngress(db, ingress);
-    const ingressPage = await listCustomerMessages(db, {
+  it("reads latest_reply_cursor from thread and validates read acknowledgements and ownership", async () => {
+    const { db, sqlite } = createTestDatabase();
+    await createThread(db, {
+      id: threadId,
       workspaceId,
       inboxId,
-      threadId,
+      visitorId,
+      clientThreadId: "client_thread_1" as ClientThreadId,
+      createdAt: new Date(500),
     });
-
-    const failure = {
+    const created = await createCustomerMessage(db, {
+      id: "message_2" as MessageId,
       workspaceId,
       inboxId,
       threadId,
-      messageId: ingress.id,
-      generation: 1,
-      transitionedAt: new Date(2_000),
-      stage: "translation" as const,
-      failureCode: "translation_failed",
-    };
-    await recordTerminalFailure(db, failure);
-    const failedPage = await listCustomerMessages(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      after: ingressPage.nextCursor,
+      clientMessageId: "client_message_2" as ClientMessageId,
+      acceptedAt: new Date(1_000),
+      originalText: "Hello",
     });
-    expect(failedPage.messages).toEqual([
-      expect.objectContaining({ id: ingress.id, state: "failed" }),
-    ]);
+    expect(created.inserted).toBe(true);
+    sqlite.prepare("update thread set latest_reply_cursor = 7 where id = ?").run(threadId);
+    sqlite
+      .prepare(
+        "insert into visitor_customer (visitor_id, customer_id, workspace_id, inbox_id, linked_at) values (?, ?, ?, ?, ?)",
+      )
+      .run(visitorId, "customer_1", workspaceId, inboxId, 500);
 
-    await recordTerminalFailure(db, failure);
-    await expect(
-      listCustomerMessages(db, {
+    const statuses = await listCustomerThreadStatuses(db, {
+      workspaceId,
+      inboxId,
+      visitorId,
+      customerId: "customer_1",
+    });
+    expect(statuses.threads).toHaveLength(1);
+    expect(statuses.threads[0]?.latestReplyCursor).toBe("7");
+
+    const listed = await listCustomerThreads(db, { workspaceId, inboxId, visitorId });
+    expect(listed.threads.map((item) => item.id)).toEqual([threadId]);
+
+    expect(
+      await findOwnedThread(db, {
         workspaceId,
         inboxId,
         threadId,
-        after: failedPage.nextCursor,
+        visitorId: "other_visitor" as VisitorId,
+        customerId: "customer_1",
       }),
-    ).resolves.toMatchObject({ messages: [] });
+    ).not.toBeNull();
+    expect(
+      await findOwnedThread(db, {
+        workspaceId,
+        inboxId,
+        threadId,
+        visitorId: "other_visitor" as VisitorId,
+      }),
+    ).toBeNull();
 
-    await reopenMessageForRetry(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      messageId: ingress.id,
-      generation: 1,
-      reopenedAt: new Date(3_000),
-    });
-    const retryPage = await listCustomerMessages(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      after: failedPage.nextCursor,
-    });
-    expect(retryPage.messages).toEqual([
-      expect.objectContaining({ id: ingress.id, state: "processing" }),
-    ]);
-
-    await reopenMessageForRetry(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      messageId: ingress.id,
-      generation: 1,
-      reopenedAt: new Date(30_000),
-    });
-    await recordTerminalFailure(db, {
-      ...failure,
-      generation: 2,
-      transitionedAt: new Date(4_000),
-    });
-    const secondFailurePage = await listCustomerMessages(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      after: retryPage.nextCursor,
-    });
-    expect(secondFailurePage.messages).toEqual([
-      expect.objectContaining({ id: ingress.id, state: "failed" }),
-    ]);
-
-    const allRevisions = await listCustomerMessages(db, {
-      workspaceId,
-      inboxId,
-      threadId,
-      after: "0" as Cursor,
-    });
-    expect(allRevisions.messages.map(({ id, state }) => [id, state])).toEqual([
-      [ingress.id, "processing"],
-      [ingress.id, "failed"],
-      [ingress.id, "processing"],
-      [ingress.id, "failed"],
-    ]);
+    const page = await listCustomerMessages(db, { workspaceId, inboxId, threadId });
+    expect(
+      await acknowledgeCustomerRead(db, {
+        workspaceId,
+        inboxId,
+        threadId,
+        cursor: "0" as Cursor,
+      }),
+    ).toBe(true);
+    expect(
+      await acknowledgeCustomerRead(db, {
+        workspaceId,
+        inboxId,
+        threadId,
+        cursor: page.nextCursor,
+      }),
+    ).toBe(true);
+    expect(
+      await acknowledgeCustomerRead(db, {
+        workspaceId,
+        inboxId,
+        threadId,
+        cursor: "999" as Cursor,
+      }),
+    ).toBe(false);
   });
 });
