@@ -1,16 +1,54 @@
 import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { describe, expect, it } from "vite-plus/test";
 
-import { customerTranscriptEntries, messageTranslations, messages, threads } from "./conversations";
-import { allowedOrigins, inboxes, products, visitors, workspaces } from "./workspaces";
+import {
+  customerTranscriptEntries,
+  messageTranslations,
+  messages,
+  replyReviews,
+  threads,
+  translationJobs,
+  translationPosts,
+  translationSelections,
+} from "./conversations";
+import {
+  allowedOrigins,
+  customers,
+  inboxes,
+  products,
+  visitorAliases,
+  visitorCustomers,
+  visitors,
+  workspaces,
+} from "./workspaces";
 
 describe("workspace D1 schema", () => {
-  it("owns the complete non-secret customer topology", () => {
-    expect(
-      [workspaces, products, inboxes, allowedOrigins, visitors].map(
-        (table) => getTableConfig(table).name,
-      ),
-    ).toEqual(["workspace", "product", "inbox", "allowed_origin", "visitor"]);
+  it("owns the complete non-secret customer topology and identity tables", () => {
+    const tables = [
+      workspaces,
+      products,
+      inboxes,
+      allowedOrigins,
+      visitors,
+      customers,
+      visitorCustomers,
+      visitorAliases,
+    ];
+    expect(tables.map((table) => getTableConfig(table).name)).toEqual([
+      "workspace",
+      "product",
+      "inbox",
+      "allowed_origin",
+      "visitor",
+      "customer",
+      "visitor_customer",
+      "visitor_alias",
+    ]);
+    for (const table of tables) {
+      for (const fk of getTableConfig(table).foreignKeys) {
+        expect(fk.reference().foreignColumns.length).toBeGreaterThan(0);
+      }
+    }
   });
 
   it("uses scoped foreign keys for every workspace-owned child", () => {
@@ -18,6 +56,9 @@ describe("workspace D1 schema", () => {
     expect(getTableConfig(inboxes).foreignKeys).toHaveLength(1);
     expect(getTableConfig(allowedOrigins).foreignKeys).toHaveLength(1);
     expect(getTableConfig(visitors).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(customers).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(visitorCustomers).foreignKeys).toHaveLength(2);
+    expect(getTableConfig(visitorAliases).foreignKeys).toHaveLength(1);
   });
 
   it("does not store runtime provider secrets", () => {
@@ -49,11 +90,31 @@ describe("workspace D1 schema", () => {
 
 describe("conversation D1 schema", () => {
   it("uses the durable model names consumed by the migration ledger", () => {
-    expect(
-      [threads, messages, customerTranscriptEntries, messageTranslations].map(
-        (table) => getTableConfig(table).name,
-      ),
-    ).toEqual(["thread", "message", "customer_transcript_entry", "message_translation"]);
+    const tables = [
+      threads,
+      messages,
+      customerTranscriptEntries,
+      messageTranslations,
+      translationJobs,
+      translationPosts,
+      replyReviews,
+      translationSelections,
+    ];
+    expect(tables.map((table) => getTableConfig(table).name)).toEqual([
+      "thread",
+      "message",
+      "customer_transcript_entry",
+      "message_translation",
+      "translation_job",
+      "translation_post",
+      "reply_review",
+      "translation_selection",
+    ]);
+    for (const table of tables) {
+      for (const fk of getTableConfig(table).foreignKeys) {
+        expect(fk.reference().foreignColumns.length).toBeGreaterThan(0);
+      }
+    }
   });
 
   it("uses append-only state revisions as the autoincrement polling cursor", () => {
@@ -84,5 +145,9 @@ describe("conversation D1 schema", () => {
     expect(getTableConfig(messages).foreignKeys).toHaveLength(1);
     expect(getTableConfig(customerTranscriptEntries).foreignKeys).toHaveLength(1);
     expect(getTableConfig(messageTranslations).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(translationJobs).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(translationPosts).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(replyReviews).foreignKeys).toHaveLength(1);
+    expect(getTableConfig(translationSelections).foreignKeys).toHaveLength(1);
   });
 });

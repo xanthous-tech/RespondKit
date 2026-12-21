@@ -169,16 +169,10 @@ function readColumnValue(
   return value;
 }
 
-function parseActivityRow(
+function readRequiredColumns(
   row: readonly unknown[],
   columns: readonly string[],
-  bounds: {
-    readonly distinctId: string;
-    readonly start: number;
-    readonly end: number;
-    readonly activityKind: ActivityKind;
-  },
-): ActivityEvent | null {
+): Map<string, string> | null {
   if (row.length !== columns.length) {
     return null;
   }
@@ -190,31 +184,22 @@ function parseActivityRow(
     }
     values.set(name, read);
   }
-  const timestamp = Date.parse(values.get("timestamp") ?? "");
-  const event = values.get("event") ?? "";
-  const distinctId = values.get("distinct_id") ?? "";
-  if (
-    distinctId !== bounds.distinctId ||
-    !Number.isFinite(timestamp) ||
-    timestamp < bounds.start ||
-    timestamp > bounds.end ||
-    !event
-  ) {
-    return null;
+  return values;
+}
+
+function isAllowedActivityEvent(event: string, activityKind: ActivityKind): boolean {
+  if (!event) {
+    return false;
   }
-  const allowed = allowedSystemEvents(bounds.activityKind);
-  if (
-    (event.startsWith("$") && !allowed.includes(event)) ||
-    (bounds.activityKind === "pageviews" && event !== "$pageview")
-  ) {
-    return null;
+  if (activityKind === "pageviews" && event !== "$pageview") {
+    return false;
   }
-  const id = values.get("uuid") ?? "";
-  if (!id) {
-    return null;
-  }
-  const path = (values.get("page_path") ?? "").split(/[?#]/, 1)[0] ?? "";
-  const details = requiredColumns
+  const allowed = allowedSystemEvents(activityKind);
+  return !event.startsWith("$") || allowed.includes(event);
+}
+
+function formatActivityDetails(values: ReadonlyMap<string, string>): string {
+  return requiredColumns
     .slice(5)
     .map((name) => {
       const value = values.get(name) ?? "";
@@ -222,12 +207,40 @@ function parseActivityRow(
     })
     .filter(Boolean)
     .join(" · ");
+}
+
+function parseActivityRow(
+  row: readonly unknown[],
+  columns: readonly string[],
+  bounds: {
+    readonly distinctId: string;
+    readonly start: number;
+    readonly end: number;
+    readonly activityKind: ActivityKind;
+  },
+): ActivityEvent | null {
+  const values = readRequiredColumns(row, columns);
+  if (values === null) {
+    return null;
+  }
+  const timestamp = Date.parse(values.get("timestamp") ?? "");
+  const event = values.get("event") ?? "";
+  const id = values.get("uuid") ?? "";
+  const inBounds =
+    values.get("distinct_id") === bounds.distinctId &&
+    Number.isFinite(timestamp) &&
+    timestamp >= bounds.start &&
+    timestamp <= bounds.end;
+  if (!id || !inBounds || !isAllowedActivityEvent(event, bounds.activityKind)) {
+    return null;
+  }
+  const path = (values.get("page_path") ?? "").split(/[?#]/, 1)[0] ?? "";
   return {
     id,
     timestamp,
     event: activityText(event, 100),
     path: activityText(path, 180),
-    details,
+    details: formatActivityDetails(values),
   };
 }
 

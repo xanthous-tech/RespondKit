@@ -1,4 +1,3 @@
-import { createCustomerMessage } from "@respondkit/conversations";
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import {
@@ -8,8 +7,7 @@ import {
   TEST_ORIGIN,
   TEST_TOPOLOGY,
 } from "../test/fixtures";
-import { agentTokenHash } from "./agent-api";
-import { createDatabase } from "./db";
+import { sha256Hex } from "./domain/crypto";
 import type { Env } from "./env";
 import { createHttpApp } from "./http";
 
@@ -20,7 +18,7 @@ const app = createHttpApp();
 beforeEach(async () => {
   await seedTopology();
   apiEnv = createTestEnv({
-    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await agentTokenHash(token),
+    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await sha256Hex(token),
     [`AGENT_NAME_${TEST_TOPOLOGY.inboxId}`]: "Helper",
   });
 });
@@ -47,15 +45,40 @@ function request(path: string, body?: unknown, overrides: Partial<Env> = {}) {
 
 async function customerMessage(threadId: string, text = "Please help", at = Date.now()) {
   const id = crypto.randomUUID();
-  await createCustomerMessage(createDatabase(env.DB), {
-    id,
-    threadId,
-    workspaceId: TEST_TOPOLOGY.workspaceId,
-    inboxId: TEST_TOPOLOGY.inboxId,
-    clientMessageId: id,
-    originalText: text,
-    acceptedAt: new Date(at),
-  });
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO message (
+        id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+        direction, original_text, customer_visible_text, operator_visible_text,
+        accepted_at, processing_status, customer_availability, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'customer_to_operator', ?, ?, ?, ?, 'succeeded', 'available', ?, ?)`,
+    ).bind(
+      id,
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      threadId,
+      id,
+      id,
+      text,
+      text,
+      text,
+      at,
+      at,
+      at,
+    ),
+    env.DB.prepare(
+      `INSERT INTO customer_transcript_entry (
+        workspace_id, inbox_id, thread_id, message_id, processing_generation, event_kind, event_at
+      ) VALUES (?, ?, ?, ?, 1, 'available', ?)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, threadId, id, at),
+    env.DB.prepare(
+      `UPDATE thread
+       SET last_activity_at = max(last_activity_at, ?),
+           updated_at = max(updated_at, ?),
+           last_customer_at = CASE WHEN last_customer_at IS NULL THEN ? ELSE max(last_customer_at, ?) END
+       WHERE id = ? AND workspace_id = ? AND inbox_id = ?`,
+    ).bind(at, at, at, at, threadId, TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId),
+  ]);
 }
 
 it("authenticates a hashed token without Origin and rejects absent, wrong, raw, reused and disabled credentials", async () => {
@@ -64,7 +87,7 @@ it("authenticates a hashed token without Origin and rejects absent, wrong, raw, 
     undefined,
     "Bearer wrong",
     "Basic nope",
-    `Bearer ${await agentTokenHash(token)}`,
+    `Bearer ${await sha256Hex(token)}`,
   ]) {
     const response = await app.request(
       "/v1/agent/threads",
@@ -76,7 +99,7 @@ it("authenticates a hashed token without Origin and rejects absent, wrong, raw, 
   expect(
     (
       await request("/threads", undefined, {
-        AGENT_TOKEN_other: await agentTokenHash(token),
+        AGENT_TOKEN_other: await sha256Hex(token),
       })
     ).status,
   ).toBe(401);
@@ -100,7 +123,7 @@ it("authenticates a hashed token without Origin and rejects absent, wrong, raw, 
 
 it("rate limits per token", async () => {
   await env.DB.prepare("INSERT INTO agent_rate_limit VALUES (?,?,120)")
-    .bind(await agentTokenHash(token), Math.floor(Date.now() / 60000))
+    .bind(await sha256Hex(token), Math.floor(Date.now() / 60000))
     .run();
   expect((await request("/threads")).status).toBe(429);
   await env.DB.prepare("UPDATE agent_rate_limit SET window=window-1").run();
@@ -221,7 +244,7 @@ it("isolates reads, replies, and attachments from another inbox", async () => {
   apiEnv = {
     ...apiEnv,
     [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: undefined,
-    AGENT_TOKEN_other: await agentTokenHash(token),
+    AGENT_TOKEN_other: await sha256Hex(token),
   };
   expect((await (await request("/threads")).json<{ threads: unknown[] }>()).threads).toEqual([]);
   expect((await request(`/threads/${customer.threadId}`)).status).toBe(404);

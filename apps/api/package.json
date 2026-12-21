@@ -16,9 +16,7 @@
     "config:apply": "vp exec tsx scripts/config-apply.ts"
   },
   "dependencies": {
-    "@respondkit/conversations": "workspace:*",
     "@respondkit/protocol": "workspace:*",
-    "@respondkit/workspaces": "workspace:*",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "entities": "catalog:",

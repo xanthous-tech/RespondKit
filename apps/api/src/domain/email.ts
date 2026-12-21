@@ -1,6 +1,17 @@
 import type { AttachmentV1 } from "@respondkit/protocol";
 import { decodeHTML } from "entities";
 
+export function resolvePublicEmailUrl(
+  publicApiUrl: string | undefined,
+  path: string,
+): string | null {
+  try {
+    return publicEmailUrl(publicApiUrl, path);
+  } catch {
+    return null;
+  }
+}
+
 export function publicEmailUrl(publicApiUrl: string | undefined, path: string): string {
   if (!publicApiUrl) {
     throw new Error("PUBLIC_API_URL is required for email files");

@@ -12,7 +12,7 @@ import {
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { agentTokenHash } from "./agent-api";
+import { sha256Hex } from "./domain/crypto";
 import { createHttpApp } from "./http";
 import {
   TEST_ORIGIN,
@@ -189,7 +189,7 @@ describe("customer HTTP API", () => {
     const customer = await createCustomerFixture();
     const agentToken = "test-only-agent-token-for-http-test";
     const apiEnv = createTestEnv({
-      [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await agentTokenHash(agentToken),
+      [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await sha256Hex(agentToken),
       [`AGENT_NAME_${TEST_TOPOLOGY.inboxId}`]: "Helper",
     });
     const app = createHttpApp();

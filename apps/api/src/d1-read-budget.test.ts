@@ -3,8 +3,8 @@ import { env } from "cloudflare:test";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 import { createTestEnv, seedTopology, TEST_ORIGIN, TEST_TOPOLOGY } from "../test/fixtures";
 import { identityToken, IDENTITY_TEST_KEY } from "../test/identity";
-import { agentTokenHash } from "./agent-api";
-import { deliverPendingEmails } from "./email";
+import { runScheduledEmailDelivery } from "./backend/boundary";
+import { sha256Hex } from "./domain/crypto";
 import type { Env } from "./env";
 import { createHttpApp } from "./http";
 
@@ -337,7 +337,7 @@ it("avoids full table scans and bounds D1 rows_read across all hot endpoints and
       ATTACHMENTS: (env as unknown as { ATTACHMENTS: R2Bucket }).ATTACHMENTS,
       IDENTITY_SIGNING_KEYS: JSON.stringify({ [TEST_TOPOLOGY.inboxId]: IDENTITY_TEST_KEY }),
     }),
-    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await agentTokenHash(agentToken),
+    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await sha256Hex(agentToken),
     [`AGENT_NAME_${TEST_TOPOLOGY.inboxId}`]: "Helper",
   };
 
@@ -516,7 +516,7 @@ it("avoids full table scans and bounds D1 rows_read across all hot endpoints and
     .bind(Date.now() - 1)
     .run();
   probe.reset();
-  await deliverPendingEmails(probedEnv);
+  await runScheduledEmailDelivery(probedEnv);
   expect(sendMock).toHaveBeenCalledTimes(1);
   await assertNoFullTableScans(probe.queries);
   expect(probe.totalRowsRead()).toBeLessThan(60);

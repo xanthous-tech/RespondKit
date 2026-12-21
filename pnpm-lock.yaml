@@ -204,15 +204,9 @@ importers:
 
   apps/api:
     dependencies:
-      '@respondkit/conversations':
-        specifier: workspace:*
-        version: link:../../packages/conversations
       '@respondkit/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@respondkit/workspaces':
-        specifier: workspace:*
-        version: link:../../packages/workspaces
       drizzle-orm:
         specifier: 'catalog:'
         version: 1.0.0-rc.6(@cloudflare/workers-types@5.20261217.1)(effect@4.2.1)(zod@4.6.6)
@@ -468,28 +462,6 @@ importers:
         specifier: 'catalog:'
         version: 1.11.1(@arethetypeswrong/core@0.18.5)(@types/node@24.13.3)(@vitest/coverage-v8@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.0.1)(playwright@1.62.1)(publint@0.3.24)(terser@5.51.2)(tsx@4.23.12)(typescript@7.0.2)(yaml@2.9.0)
 
-  packages/conversations:
-    dependencies:
-      '@respondkit/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      '@respondkit/workspaces':
-        specifier: workspace:*
-        version: link:../workspaces
-      drizzle-orm:
-        specifier: 'catalog:'
-        version: 1.0.0-rc.6(@cloudflare/workers-types@5.20261217.1)(effect@4.2.1)(zod@4.6.6)
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 24.13.3
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-      vite-plus:
-        specifier: 'catalog:'
-        version: 1.11.1(@arethetypeswrong/core@0.18.5)(@types/node@24.13.3)(@vitest/coverage-v8@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.0.1)(playwright@1.62.1)(publint@0.3.24)(terser@5.51.2)(tsx@4.23.12)(typescript@7.0.2)(yaml@2.9.0)
-
   packages/paraglide-android:
     dependencies:
       '@respondkit/paraglide-resources':
@@ -653,28 +625,6 @@ importers:
       vitest:
         specifier: 5.1.2
         version: 5.1.2(@types/node@24.13.3)(@vitest/browser-preview@5.1.2)(@vitest/coverage-v8@5.1.2)(@vitest/ui@5.1.2)(jsdom@30.0.1)(vite@8.4.5(@types/node@24.13.3)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.12)(yaml@2.9.0))
-
-  packages/workspaces:
-    dependencies:
-      '@respondkit/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      drizzle-orm:
-        specifier: 'catalog:'
-        version: 1.0.0-rc.6(@cloudflare/workers-types@5.20261217.1)(effect@4.2.1)(zod@4.6.6)
-      zod:
-        specifier: 'catalog:'
-        version: 4.6.6
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 24.13.3
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-      vite-plus:
-        specifier: 'catalog:'
-        version: 1.11.1(@arethetypeswrong/core@0.18.5)(@types/node@24.13.3)(@vitest/coverage-v8@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.0.1)(playwright@1.62.1)(publint@0.3.24)(terser@5.51.2)(tsx@4.23.12)(typescript@7.0.2)(yaml@2.9.0)
 
 packages:
 
