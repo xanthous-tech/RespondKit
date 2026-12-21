@@ -27,6 +27,27 @@ const effectOnlyInTheBackend = {
   ],
 };
 
+const operationsReachTheOutsideThroughServices = {
+  patterns: [
+    {
+      group: [
+        "drizzle-orm",
+        "drizzle-orm/*",
+        "../services/db",
+        "../services/db.*",
+        "../schema",
+        "../schema/*",
+        "../boundary",
+        "../boundary.*",
+        "../../db",
+        "../../db.*",
+      ],
+      message:
+        "An operation never touches Drizzle or raw D1 directly. Use a repository or service from apps/api/src/backend.",
+    },
+  ],
+};
+
 const legacyComplexityFiles = [
   "apps/widget/src/demo-api.ts",
   "packages/api-client/src/client.ts",
@@ -38,10 +59,6 @@ const legacyComplexityFiles = [
 ];
 
 const legacyCurlyFiles = [
-  "apps/api/scripts/config-apply.ts",
-  "apps/api/src/customer-identity.ts",
-  "apps/api/src/email.ts",
-  "apps/api/src/session.ts",
   "apps/native-example/App.tsx",
   "apps/native-example/demo-client.ts",
   "apps/web/scripts/agent-docs.ts",
@@ -72,7 +89,6 @@ const legacyCurlyFiles = [
   "packages/react/src/widget/unread-replies.test.tsx",
   "packages/react/src/widget/use-reply-status.ts",
   "packages/react/src/widget/use-respondkit.ts",
-  "packages/workspaces/src/customer-identity.ts",
   "scripts/check-npm-packages.ts",
   "scripts/generate-localizations.ts",
   "scripts/lib/npm-release.mjs",
@@ -150,8 +166,16 @@ export default defineConfig({
         rules: { "no-restricted-imports": "off", "project/no-throw": "error" },
       },
       {
+        files: ["apps/api/src/backend/operations/**"],
+        rules: { "no-restricted-imports": ["error", operationsReachTheOutsideThroughServices] },
+      },
+      {
         files: ["apps/api/src/backend/boundary.ts"],
         rules: { "effecttsgo/strict-effect-provide": "off", "project/no-effect-run": "off" },
+      },
+      {
+        files: ["apps/api/src/backend/**/*.test.ts"],
+        rules: { "effecttsgo/strict-effect-provide": "off", "project/no-throw": "off" },
       },
       {
         files: legacyComplexityFiles,

@@ -2,8 +2,6 @@
   "threshold": 20,
   "packages": {
     "packages/protocol": {},
-    "packages/workspaces": {},
-    "packages/conversations": {},
     "apps/api": {}
   }
 }
