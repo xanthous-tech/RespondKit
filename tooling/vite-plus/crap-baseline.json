@@ -2,28 +2,8 @@
   "threshold": 20,
   "packages": {
     "packages/protocol": {},
-    "packages/workspaces": {
-      "src/customer-identity.ts::recordVisitorAliases": 42,
-      "src/repository.ts::upsertVisitor": 182
-    },
-    "packages/conversations": {
-      "src/repository.ts::acceptOperatorIngress": 182,
-      "src/repository.ts::markOperatorAuditProjected": 30,
-      "src/repository.ts::prepareOperatorMessageStatements": 56,
-      "src/repository.ts::requireTranslationResult": 56
-    },
-    "apps/api": {
-      "src/activity-service.ts::fetchActivity": 48.84514285714284,
-      "src/discord-activity.ts::handleActivityInteraction": 65.057875,
-      "src/discord-translation.ts::handleTranslationInteraction": 61.614,
-      "src/discord-translation.ts::updatePrivateInteraction": 24.332328174783797,
-      "src/email-ingress.ts::receiveThreadEmail": 30.322210622964015,
-      "src/http.ts::workflowStatusText": 46.85185185185186,
-      "src/read-receipts.ts::syncDiscordReadReceipts": 30,
-      "src/workflows/message.ts::discordOperation": 30,
-      "src/workflows/message.ts::safeThreadName": 56,
-      "src/workflows/message.ts::starterContent": 462,
-      "src/workflows/translation.ts::TranslationWorkflow.publish": 29.202321347291754
-    }
+    "packages/workspaces": {},
+    "packages/conversations": {},
+    "apps/api": {}
   }
 }

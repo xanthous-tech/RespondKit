@@ -174,7 +174,7 @@ Unread means `latestReplyCursor > locallyViewedCursor`, compared numerically. Re
 
 Messages have stable client IDs and immutable retry payloads. Drafts and pending IDs survive dismissal and restarts. An uncertain response can be safely retried; it cannot become a second message because the same ID and text are reused. Canonical message revisions replace existing rows. Closed conversations remain viewable and reject new sends. Customer input is limited to 6,000 UTF-16 code units, matching the current protocol.
 
-The merged SDKs support text and file attachments, with English UI strings and optional server-side message translation. They have no push registration, background delivery service, app-icon badge, or automatic product telemetry. Supply only bounded context you intend to send to support. Arbitrary metadata is stored by the API but is not currently projected into Discord; that is separate server work.
+The merged SDKs support text and file attachments with English UI strings. They have no push registration, background delivery service, app-icon badge, or automatic product telemetry. Supply only bounded context you intend to send to support. Arbitrary metadata is stored by the API and returned on the visitor object in the Agent API.
 
 ## Run and validate
 
@@ -201,7 +201,7 @@ open native/examples/ios/RespondKitExample.xcodeproj
 native/android/gradlew -p native/android :example:installDebug
 ```
 
-The fixture server binds only to `127.0.0.1:8789`, retains data in memory, and never contacts Discord or Gemini. iOS Simulator uses localhost; Android Emulator uses `10.0.2.2`. Restarting it clears server history. Open the widget and send text to receive a demo reply. After closing the widget, simulate another reply:
+The fixture server binds only to `127.0.0.1:8789` and retains data in memory. iOS Simulator uses localhost; Android Emulator uses `10.0.2.2`. Restarting it clears server history. Open the widget and send text to receive a demo reply. After closing the widget, simulate another reply:
 
 ```sh
 curl -X POST http://127.0.0.1:8789/demo/reply -H 'Content-Type: application/json' -d '{"text":"A reply while chat was closed"}'
@@ -214,7 +214,7 @@ xcodebuild -project native/examples/ios/RespondKitExample.xcodeproj -scheme Resp
 native/android/gradlew -p native/android :compose:connectedDebugAndroidTest
 ```
 
-Compose instrumentation uses an injected API, so it needs an emulator but no server. Demo tests do not replace a deployment-specific Discord/translation smoke test before integration rollout.
+Compose instrumentation uses an injected API, so it needs an emulator but no server. Demo tests do not replace a deployment-specific smoke test before integration rollout.
 
 ## Testing against the same live instance as the web playground
 
@@ -233,14 +233,14 @@ adb shell am force-stop dev.respondkit.example
 adb shell am start -n dev.respondkit.example/.MainActivity --es apiUrl https://api.respondkit.dev --es inboxId inbox_respondkit_test --es origin http://localhost:5173 --ez openSupport true
 ```
 
-Close the widget to select its accent or test the host’s red dot. Send a message, close the widget while keeping the app foregrounded, then reply in the configured Discord test inbox: the dot appears on the next poll. Opening and viewing that conversation clears it. Live sends reach the real support inbox. Reuse these launch commands when restarting a live demo; ordinary launches without overrides use the local fixture configuration. Automated UI tests continue to use the local fixture.
+Close the widget to select its accent or test the host’s red dot. Send a message, close the widget while keeping the app foregrounded, then send a reply through the Agent API for the configured test inbox: the dot appears on the next poll. Opening and viewing that conversation clears it. Live sends reach the real support inbox. Reuse these launch commands when restarting a live demo; ordinary launches without overrides use the local fixture configuration. Automated UI tests continue to use the local fixture.
 
 ### Client greeting
 
-SwiftUI `RespondKitScreen(store: store, greeting: "Hi! How can we help?")` and Compose `RespondKitScreen(store, onClose, greeting = "Hi! How can we help?")` accept an optional client-only greeting. It starts fresh conversations and stays above the messages during that store session. Restored history does not gain a synthetic message; greetings never reach Discord, email, or unread counts.
+SwiftUI `RespondKitScreen(store: store, greeting: "Hi! How can we help?")` and Compose `RespondKitScreen(store, onClose, greeting = "Hi! How can we help?")` accept an optional client-only greeting. It starts fresh conversations and stays above the messages during that store session. Restored history does not gain a synthetic message; greetings never reach email or unread counts.
 
 ### Native device context
 
 Session context now accepts `device: {platform, model, osVersion, appVersion?, sdk?}`. Swift stores automatically collect the hardware model identifier (for example `iPhone17,3`), OS version, and host app version. Compose's screen/lifecycle adapter collects Android manufacturer/model, OS release, and host app version. Headless Android users can supply `CustomerContext(device = ...)` or call `store.setDeviceContext(androidDeviceContext(context))` before refreshing. Host-supplied values override defaults.
 
-The API validates and stores these fields independently from the transport User-Agent and shows both in the Discord thread starter. Web clients keep their existing User-Agent behavior. Device context is advisory diagnostics; it contains no serial number, advertising ID, or unique hardware identifier. Apply `0005_native_device.sql` before deploying the updated Worker.
+The API validates and stores these fields independently from the transport User-Agent and exposes both on the visitor object in the Agent API. Web clients keep their existing User-Agent behavior. Device context is advisory diagnostics; it contains no serial number, advertising ID, or unique hardware identifier. Apply `0005_native_device.sql` before deploying the updated Worker.

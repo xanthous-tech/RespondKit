@@ -10,7 +10,7 @@ RespondKit now has separate iOS and Android resource compiler packages, a shared
 
 SDK views still use their existing English strings. The generated resources are not yet wired into SDK bundles, and `context.locale` still supplies conversation context rather than selecting translated UI controls. Do not add a `messages` prop or assume a UI locale option exists before the client integration is released.
 
-Keep SDK controls, host-owned titles/greetings, and customer conversation text separate. Operator-requested conversation translation remains a backend feature.
+Keep SDK controls, host-owned titles/greetings, and customer conversation text separate. Support agents translate replies directly before posting through the Agent API.
 
 ## One source, native outputs
 

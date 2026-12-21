@@ -1,8 +1,8 @@
 # RespondKit
 
-RespondKit is a small, multilingual support stack for indie products. Customers use a React or native chat widget, and each support thread appears in a Discord forum post in its original language. Operators have three Discord actions: **Translate to English** on a customer message, `/reply` (plain or with `translate:…`), and `/activity` for PostHog events.
+RespondKit is a support chat stack for indie products. Customers talk in a React, React Native, SwiftUI, or Android Compose widget, and external support runners read threads and send replies through an inbox-scoped HTTP Agent API.
 
-The runtime is one Cloudflare Worker bundle with D1 and Cloudflare Workflows. It deliberately has no control-plane dashboard, Better Auth, Queue, Cron trigger, Durable Object, WebSocket, or Discord Gateway.
+The runtime is one Cloudflare Worker bundle backed by D1, R2 for private file attachments, and a minute cron for unread customer follow-up email. Messages write atomically to D1 with no Cloudflare Workflows, Discord bot, backend translation service, Durable Object, or WebSocket.
 
 ## Native widgets
 
@@ -18,21 +18,19 @@ See the [native integration and demo guide](docs/native/README.md) for SPM setup
 
 ```text
 apps/
-  api/          Hono Worker, MessageWorkflow, D1 migrations, setup scripts
+  api/          Hono Worker, Agent API, email follow-up, D1 migrations, setup scripts
+  web/          Documentation site and agent Markdown exports
   widget/       Vite playground and Playwright browser host
 packages/
   protocol/     public v1 DTOs, validation, and opaque IDs
   api-client/   retry-safe customer API client
   react/        embeddable Tailwind v4 + shadcn customer widget
-  workspaces/   workspace/product/inbox/origin persistence
-  conversations/ thread, message, translation, and cursor persistence
-  translation/  Vercel AI SDK Gemini adapter and protected-text translation
-  discord/      signed interactions, REST projection, commands, and mappings
+  react-native/ native React Native screen and TypeScript store
+  workspaces/   workspace/product/inbox/origin/visitor persistence
+  conversations/ thread, message, and transcript cursor persistence
 ```
 
-Feature packages export TypeScript source directly. Only `apps/api` and `apps/widget` build production bundles.
-
-The reviewed system design and message flows are in [docs/architecture/base-v1.md](docs/architecture/base-v1.md).
+Feature packages export TypeScript source directly. Only `apps/api`, `apps/web`, and `apps/widget` build production bundles.
 
 ## Key-free development
 
@@ -46,7 +44,7 @@ pnpm build:all
 pnpm --dir apps/widget test:e2e
 ```
 
-The API suite runs against Cloudflare's local Vitest pool with an isolated D1 database and local Workflow test helpers. Discord signature and REST behavior use fixtures/mocks; Gemini translation uses an injected fake model. These commands do not need external credentials.
+The API suite runs against Cloudflare's local Vitest pool with an isolated D1 database and local R2 bucket. PostHog activity and email provider calls use injected mocks. These commands do not need external credentials.
 
 Run the widget playground with:
 
@@ -61,14 +59,13 @@ Copy the example and replace its placeholder IDs:
 ```bash
 cp apps/api/config/workspaces.example.json apps/api/config/workspaces.local.json
 pnpm config:apply --local
-pnpm discord:commands:apply --dry-run
 ```
 
-`config:apply` validates the complete workspace → product → inbox topology, applies the checked-in D1 migration, and idempotently seeds the local database. The Discord dry run prints the guild-scoped command registration requests (`/reply`, **Translate to English**, `/activity`) without contacting Discord. See the [optional translation setup and test guide](docs/architecture/optional-translation.md) for inbox enablement, permissions, and rollout.
+`config:apply` validates the complete workspace, product, inbox, and origin topology, applies the checked-in D1 migrations, and idempotently seeds the local database.
 
 Inbox origin allowlists accept exact production origins and loopback any-port patterns such as `http://localhost:*` or `http://127.0.0.1:*`. Wildcards are rejected for non-loopback hosts so a development convenience cannot expose an inbox to arbitrary websites.
 
-Live local API development additionally needs an uncommitted `apps/api/.dev.vars`, based on `.dev.vars.example`. Do not commit it. Remote deployments should use `wrangler secret put` for secrets rather than plaintext configuration.
+Live local API development additionally needs an uncommitted `apps/api/.dev.vars`, based on `apps/api/.dev.vars.example`. Do not commit it. Remote deployments should use `wrangler secret put` for secrets rather than plaintext configuration.
 
 ## React integration
 
@@ -102,14 +99,19 @@ The widget preserves a browser visitor through anonymous use and login. Customer
 
 The package uses shadcn primitives with Tailwind v4 utilities namespaced as `ac:` and does not import Tailwind preflight, so it can coexist with the host product's Tailwind/shadcn theme.
 
-This release is intended for a monitored, low-volume pilot. Discord ambiguity recovery currently inspects the newest 100 messages and at most 50 active plus 50 archived forum threads. A retry delayed until the original projection has moved beyond that window can duplicate a Discord projection; production-scale use needs paginated reconciliation to a persisted boundary and a canonical content digest.
+## Support Agent API and integrations
 
-## Credential-backed validation still required
+- Support runner HTTP API: see [apps/web/content/docs/agent-api.mdx](apps/web/content/docs/agent-api.mdx) for `GET /v1/agent/threads`, `GET /v1/agent/threads/:id`, `POST /v1/agent/threads/:id/replies`, and `GET /v1/agent/threads/:id/attachments/:attachmentId`.
+- Unread follow-up email and customer email replies: see [docs/integrations/cloudflare-email.md](docs/integrations/cloudflare-email.md).
+- Private R2 attachments: see [docs/integrations/attachments.md](docs/integrations/attachments.md).
+- Optional PostHog customer activity: see [docs/integrations/posthog-activity.md](docs/integrations/posthog-activity.md).
 
-The implementation and automated tests are key-free. Before a real-world pilot, provision separate development credentials for:
+## Credential-backed validation
 
-- Gemini (`GEMINI_API_KEY`)
-- a Discord application/bot (`DISCORD_BOT_TOKEN`, application ID, and Ed25519 public key)
+The implementation and automated tests are key-free. Before a staging deployment, provision:
+
 - a random customer-session signing secret (`SESSION_SIGNING_KEY`)
-
-Then run one Thai and one Burmese customer message end to end, verify original-language Discord delivery, use **Translate to English**, and invoke `/reply translate:th` then `/reply translate:customer` to validate localized customer delivery. Also verify plain `/reply` works with translation disabled. Follow the [translation test checklist](docs/architecture/optional-translation.md#test-checklist).
+- per-inbox SHA-256 hashed agent bearer tokens (`AGENT_TOKEN_<inboxId>`)
+- optional per-inbox identity signing keys (`IDENTITY_SIGNING_KEY_<inboxId>`)
+- optional PostHog endpoint read keys (`POSTHOG_API_KEY_<inboxId>`)
+- optional Cloudflare Email Service sending and routing bindings
