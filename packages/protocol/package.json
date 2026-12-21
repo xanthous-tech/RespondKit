@@ -47,7 +47,8 @@
   "scripts": {
     "build:npm": "vp pack",
     "typecheck": "vp check",
-    "test": "vp test"
+    "test": "vp test",
+    "test:coverage": "vp test run --coverage"
   },
   "dependencies": {
     "zod": "catalog:"

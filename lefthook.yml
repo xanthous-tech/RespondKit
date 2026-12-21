@@ -27,3 +27,22 @@ pre-commit:
         for n in "$a" "$b" "$c"; do case $n in ''|??????*) u ;; esac; done
         if [ "$a" -lt 8 ] || { [ "$a" -eq 8 ] && { [ "$b" -lt 25 ] || { [ "$b" -eq 25 ] && { [ "$c" -lt 1 ] || { [ "$c" -eq 1 ] && [ -n "$pre" ]; }; }; }; }; }; then echo "gitleaks $v is older than 8.25.1: brew upgrade gitleaks (OF-548)" >&2; exit 1; fi
         "$GL" git --pre-commit --staged --redact --ignore-gitleaks-allow --verbose --no-banner --config .gitleaks.toml .
+    disable-directives:
+      glob: "*.{js,ts,cjs,mjs,cts,mts,jsx,tsx}"
+      run: pnpm lint:directives --staged {staged_files}
+      skip:
+        - merge
+        - rebase
+    vite-plus:
+      glob: "*.{js,ts,cjs,mjs,cts,mts,jsx,tsx,json,jsonc,css}"
+      run: pnpm exec effect-tsgo vp staged
+      stage_fixed: true
+      skip:
+        - merge
+        - rebase
+
+pre-push:
+  commands:
+    quality:
+      glob: "*"
+      run: pnpm check && pnpm test:all && pnpm test:quality

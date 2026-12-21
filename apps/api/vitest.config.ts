@@ -24,6 +24,20 @@ export default defineConfig(async () => ({
   ],
   test: {
     setupFiles: ["./test/setup.ts"],
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.ts"],
+      exclude: ["src/**/*.test.ts"],
+      reporter: ["text", "html", "json", "json-summary"],
+      reportsDirectory: "coverage",
+      thresholds: {
+        lines: 85,
+        functions: 88,
+        branches: 70,
+        statements: 82,
+        autoUpdate: (value) => Math.floor(value),
+      },
+    },
   },
   define: {
     __D1_MIGRATIONS__: JSON.stringify(await readD1Migrations("./migrations")),
