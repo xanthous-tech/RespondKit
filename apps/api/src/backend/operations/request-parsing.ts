@@ -3,6 +3,8 @@ import type { z } from "zod";
 
 import { InvalidRequest } from "../errors";
 
+export type RequestBody = Effect.Effect<unknown, InvalidRequest>;
+
 export function parseSchema<A>(
   schema: z.ZodType<A>,
   value: unknown,
@@ -22,7 +24,7 @@ export function parseRequestJson(
     readonly invalidMessage?: string;
     readonly tooLargeMessage?: string;
   },
-): Effect.Effect<unknown, InvalidRequest> {
+): RequestBody {
   return Effect.gen(function* () {
     const text = yield* Effect.tryPromise({
       try: readText,

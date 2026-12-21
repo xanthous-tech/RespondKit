@@ -27,7 +27,7 @@ export default defineConfig(async () => ({
       thresholds: {
         lines: 95,
         functions: 100,
-        branches: 86,
+        branches: 87,
         statements: 95,
         autoUpdate: (value) => Math.floor(value),
       },

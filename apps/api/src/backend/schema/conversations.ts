@@ -26,7 +26,6 @@ import { inboxes, visitors } from "./workspaces";
 const nowInMilliseconds = sql`(unixepoch() * 1000)`;
 
 export const threadStatuses = ["open", "closed"] as const;
-export type ThreadStatus = (typeof threadStatuses)[number];
 
 export const messageDirections = [
   "customer_to_operator",
@@ -45,7 +44,6 @@ export const operatorProjectionStatuses = [
   "failed",
   "not_applicable",
 ] as const;
-export type OperatorProjectionStatus = (typeof operatorProjectionStatuses)[number];
 
 export const discordAuditStatuses = ["pending", "projected", "failed", "not_applicable"] as const;
 export type DiscordAuditStatus = (typeof discordAuditStatuses)[number];
@@ -58,7 +56,6 @@ export const messageFailureStages = [
   "discord_projection",
   "discord_audit",
 ] as const;
-export type MessageFailureStage = (typeof messageFailureStages)[number];
 
 export const threads = sqliteTable(
   "thread",
@@ -256,7 +253,6 @@ export const messages = sqliteTable(
 );
 
 export const customerTranscriptEventKinds = ["processing", "available", "failed"] as const;
-export type CustomerTranscriptEventKind = (typeof customerTranscriptEventKinds)[number];
 
 export const customerTranscriptEntries = sqliteTable(
   "customer_transcript_entry",
@@ -425,10 +421,4 @@ export const translationSelections = sqliteTable(
 );
 
 export type ThreadRow = typeof threads.$inferSelect;
-export type NewThreadRow = typeof threads.$inferInsert;
 export type MessageRow = typeof messages.$inferSelect;
-export type NewMessageRow = typeof messages.$inferInsert;
-export type CustomerTranscriptEntryRow = typeof customerTranscriptEntries.$inferSelect;
-export type NewCustomerTranscriptEntryRow = typeof customerTranscriptEntries.$inferInsert;
-export type MessageTranslationRow = typeof messageTranslations.$inferSelect;
-export type NewMessageTranslationRow = typeof messageTranslations.$inferInsert;

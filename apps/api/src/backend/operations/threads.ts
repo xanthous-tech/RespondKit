@@ -20,7 +20,7 @@ import {
   requireOwnedThread,
   type CustomerAuthHeaders,
 } from "./customer-auth";
-import { parseSchema } from "./request-parsing";
+import { parseSchema, type RequestBody } from "./request-parsing";
 
 const buildMessageAcceptance = Effect.fn("buildMessageAcceptance")(function* (message: MessageRow) {
   if (message.clientMessageId === null) {
@@ -93,10 +93,10 @@ export const listThreadStatuses = Effect.fn("listThreadStatuses")(function* (
 
 export const createCustomerThread = Effect.fn("createCustomerThread")(function* (
   headers: CustomerAuthHeaders,
-  rawBody: unknown,
+  body: RequestBody,
 ) {
   const auth = yield* authenticateCustomer(headers);
-  const request = yield* parseSchema(CreateThreadRequestV1Schema, rawBody);
+  const request = yield* parseSchema(CreateThreadRequestV1Schema, yield* body);
   const createdAt = yield* DateTime.nowAsDate;
   const id = yield* Effect.promise(() =>
     deriveThreadId({
@@ -114,7 +114,6 @@ export const createCustomerThread = Effect.fn("createCustomerThread")(function* 
     visitorId: auth.claims.visitorId,
     clientThreadId: request.clientThreadId,
     createdAt,
-    customerLanguage: null,
   });
   return { thread: toCustomerThreadV1(thread) };
 });
@@ -131,11 +130,11 @@ export const getCustomerThread = Effect.fn("getCustomerThread")(function* (
 export const markThreadRead = Effect.fn("markThreadRead")(function* (input: {
   readonly headers: CustomerAuthHeaders;
   readonly threadId: ThreadId;
-  readonly rawBody: unknown;
+  readonly body: RequestBody;
 }) {
   const auth = yield* authenticateCustomer(input.headers);
   const thread = yield* requireOwnedThread(auth, input.threadId);
-  const { cursor } = yield* parseSchema(MarkThreadReadRequestV1Schema, input.rawBody);
+  const { cursor } = yield* parseSchema(MarkThreadReadRequestV1Schema, yield* input.body);
   const conversations = yield* ConversationsRepo;
   const accepted = yield* conversations.acknowledgeCustomerRead({
     workspaceId: auth.claims.workspaceId,
@@ -177,14 +176,14 @@ export const listThreadMessages = Effect.fn("listThreadMessages")(function* (inp
 export const sendThreadMessage = Effect.fn("sendThreadMessage")(function* (input: {
   readonly headers: CustomerAuthHeaders;
   readonly threadId: ThreadId;
-  readonly rawBody: unknown;
+  readonly body: RequestBody;
 }) {
   const auth = yield* authenticateCustomer(input.headers);
   const thread = yield* requireOwnedThread(auth, input.threadId);
   if (thread.status !== "open") {
     return yield* new Conflict({ message: "The support thread is closed" });
   }
-  const request = yield* parseSchema(SendMessageRequestV1Schema, input.rawBody);
+  const request = yield* parseSchema(SendMessageRequestV1Schema, yield* input.body);
   const attachmentIds = request.attachmentIds ?? [];
   const identity = yield* Effect.promise(() =>
     deriveCustomerMessageIdentity({
@@ -223,6 +222,7 @@ export const sendThreadMessage = Effect.fn("sendThreadMessage")(function* (input
 
   const created = yield* conversations.createCustomerMessage({
     id: identity.messageId,
+    workflowInstanceId: identity.workflowInstanceId,
     workspaceId: auth.claims.workspaceId,
     inboxId: auth.claims.inboxId,
     threadId: thread.id,
@@ -230,7 +230,6 @@ export const sendThreadMessage = Effect.fn("sendThreadMessage")(function* (input
     acceptedAt: now,
     originalText: request.text,
     attachments,
-    localeHint: auth.visitor.locale,
   });
   if (!created.immutablePayloadMatches) {
     return yield* new Conflict({

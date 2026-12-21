@@ -1,7 +1,6 @@
 import { Context, Effect, Layer } from "effect";
 
 import type { AttachmentScope } from "../../domain/attachments";
-import type { StorageError } from "../errors";
 import { Db } from "../services/db";
 
 export interface AttachmentRow {
@@ -28,69 +27,10 @@ export interface AgentAttachmentRow {
   readonly size: number;
 }
 
-export class AttachmentsRepo extends Context.Service<
-  AttachmentsRepo,
+export class AttachmentsRepo extends Context.Service<AttachmentsRepo>()(
+  "respondkit/AttachmentsRepo",
   {
-    readonly findById: (id: string) => Effect.Effect<AttachmentRow | null, StorageError>;
-    readonly findOwned: (
-      scope: AttachmentScope,
-      id: string,
-    ) => Effect.Effect<AttachmentRow | null, StorageError>;
-    readonly insertPending: (input: {
-      readonly id: string;
-      readonly scope: AttachmentScope;
-      readonly objectKey: string;
-      readonly downloadToken: string;
-      readonly downloadUrl: string;
-      readonly name: string;
-      readonly contentType: string;
-      readonly size: number;
-      readonly uploadId: string;
-      readonly partSize: number;
-    }) => Effect.Effect<void, StorageError>;
-    readonly upsertPart: (
-      attachmentId: string,
-      partNumber: number,
-      etag: string,
-    ) => Effect.Effect<void, StorageError>;
-    readonly listParts: (
-      attachmentId: string,
-    ) => Effect.Effect<readonly R2UploadedPart[], StorageError>;
-    readonly markReady: (attachmentId: string) => Effect.Effect<void, StorageError>;
-    readonly markAborted: (attachmentId: string) => Effect.Effect<void, StorageError>;
-    readonly findDownloadableByToken: (
-      token: string,
-    ) => Effect.Effect<AttachmentRow | null, StorageError>;
-    readonly findAgentThreadAttachment: (input: {
-      readonly attachmentId: string;
-      readonly inboxId: string;
-      readonly workspaceId: string;
-      readonly threadId: string;
-    }) => Effect.Effect<AgentAttachmentRow | null, StorageError>;
-    readonly claimForMessage: (
-      ids: readonly string[],
-      messageId: string,
-    ) => Effect.Effect<readonly string[], StorageError>;
-    readonly insertEmailAttachment: (input: {
-      readonly id: string;
-      readonly scope: AttachmentScope;
-      readonly objectKey: string;
-      readonly downloadToken: string;
-      readonly downloadUrl: string;
-      readonly name: string;
-      readonly contentType: string;
-      readonly size: number;
-      readonly messageId: string;
-    }) => Effect.Effect<
-      { readonly status: string; readonly download_url: string } | null,
-      StorageError
-    >;
-    readonly markEmailAttachmentReady: (id: string) => Effect.Effect<void, StorageError>;
-  }
->()("respondkit/AttachmentsRepo") {
-  static layer = Layer.effect(
-    AttachmentsRepo,
-    Effect.gen(function* () {
+    make: Effect.gen(function* () {
       const db = yield* Db;
 
       const findById = Effect.fn("AttachmentsRepo.findById")(function* (id: string) {
@@ -292,5 +232,7 @@ export class AttachmentsRepo extends Context.Service<
         markEmailAttachmentReady,
       };
     }),
-  );
+  },
+) {
+  static readonly layer = Layer.effect(AttachmentsRepo, AttachmentsRepo.make);
 }

@@ -8,7 +8,6 @@ import {
 } from "@respondkit/protocol";
 import { Clock, DateTime, Effect } from "effect";
 import PostalMime from "postal-mime";
-import { z } from "zod";
 
 import { buildEmailFileHeaders, sanitizeAttachmentFilename } from "../../domain/attachments";
 import { randomHexToken } from "../../domain/crypto";
@@ -16,8 +15,6 @@ import {
   customerEmailPreview,
   emailPreview,
   formatBatchedEmailText,
-  formatReplyEmailSubject,
-  formatReplyToAddress,
   isAutomatedEmail,
   isValidMessageId,
   parseReplyAddress,
@@ -26,6 +23,7 @@ import {
 import { deriveEmailAttachmentId, deriveEmailClientMessageId } from "../../domain/identity";
 import type { IncomingEmail } from "../../env";
 import { EmailError, NotFound } from "../errors";
+import { logFailure } from "../failure-log";
 import { AttachmentsRepo } from "../repositories/attachments";
 import { ConversationsRepo } from "../repositories/conversations";
 import { EmailRepo } from "../repositories/email";
@@ -34,67 +32,17 @@ import { AttachmentsStore } from "../services/attachments-store";
 import { EmailSender } from "../services/email-sender";
 import { RuntimeConfig } from "../services/runtime-config";
 
-export const enqueueReplyEmail = Effect.fn("enqueueReplyEmail")(function* (messageId: string) {
-  const emailRepo = yield* EmailRepo;
-  const row = yield* emailRepo.findPublishedReplyForEmail(messageId);
-  if (!row?.email) {
-    return;
-  }
-  const workspaces = yield* WorkspacesRepo;
-  const emailConfig = yield* workspaces.findInboxEmailConfig(row.inbox_id as InboxId);
-  if (emailConfig === null) {
-    return;
-  }
-  const parsedRecipient = z.email().safeParse(row.email);
-  if (!parsedRecipient.success) {
-    return yield* new EmailError({
-      operation: "email.parseRecipient",
-      cause: parsedRecipient.error,
-    });
-  }
-  const recipient = parsedRecipient.data.toLowerCase();
-  const routeToken = yield* emailRepo.ensureThreadEmailRoute(
-    row.thread_id,
-    recipient,
-    randomHexToken(1),
-  );
-  if (routeToken === null) {
-    return yield* new EmailError({
-      operation: "email.ensureRoute",
-      cause: "Email route missing",
-    });
-  }
-  const nowMs = yield* Clock.currentTimeMillis;
-  yield* emailRepo.insertEmailDelivery({
-    messageId,
-    routeToken,
-    sender: emailConfig.from,
-    replyTo: formatReplyToAddress(routeToken, emailConfig.replyDomain),
-    subject: formatReplyEmailSubject(emailConfig.name, row.thread_id),
-    body: row.body,
-    updatedAtMs: nowMs,
-    dueAtMs: row.event_at + emailConfig.unreadDelaySeconds * 1_000,
-    transcriptCursor: row.cursor,
-    threadId: row.thread_id,
-  });
-});
-
 export const deliverPendingEmails = Effect.fn("deliverPendingEmails")(function* () {
   const sender = yield* EmailSender;
   if (!sender.isConfigured) {
     return;
   }
   const emailRepo = yield* EmailRepo;
-  const workspaces = yield* WorkspacesRepo;
   const startNowMs = yield* Clock.currentTimeMillis;
   yield* emailRepo.markStaleSendingUnknown(startNowMs - 600_000);
   const groups = yield* emailRepo.listDueEmailGroups(startNowMs);
 
   for (const mail of groups) {
-    const emailConfig = yield* workspaces.findInboxEmailConfig(mail.inbox_id as InboxId);
-    if (emailConfig === null) {
-      continue;
-    }
     const batchId = crypto.randomUUID();
     const claimNowMs = yield* Clock.currentTimeMillis;
     yield* emailRepo.claimDueGroupForSending({
@@ -122,7 +70,12 @@ export const deliverPendingEmails = Effect.fn("deliverPendingEmails")(function* 
       })
       .pipe(
         Effect.map((result) => ({ ok: true as const, messageId: result.messageId })),
-        Effect.catchTag("EmailError", () => Effect.succeed({ ok: false as const })),
+        Effect.catchTag("EmailError", (failure) =>
+          Effect.sync(() => {
+            logFailure(failure, { surface: "scheduled" });
+            return { ok: false as const };
+          }),
+        ),
       );
     const finishNowMs = yield* Clock.currentTimeMillis;
     if (sent.ok) {
@@ -370,6 +323,7 @@ export const receiveThreadEmail = Effect.fn("receiveThreadEmail")(function* (
   const acceptedAt = yield* DateTime.nowAsDate;
   yield* conversations.createCustomerMessage({
     id: identity.messageId,
+    workflowInstanceId: identity.workflowInstanceId,
     workspaceId: workspaceId.data,
     inboxId: inboxId.data,
     threadId: threadId.data,

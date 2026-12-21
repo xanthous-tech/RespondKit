@@ -1,4 +1,4 @@
-import type { InboxId, MessageId, ThreadId } from "@respondkit/protocol";
+import type { InboxId, ThreadId } from "@respondkit/protocol";
 import { Clock, Effect } from "effect";
 import { z } from "zod";
 
@@ -13,19 +13,14 @@ import {
 } from "../../domain/messages";
 import { readBearerToken } from "../../domain/session";
 import { Conflict, InvalidRequest, NotFound, RateLimited, Unauthorized } from "../errors";
-import {
-  AgentRepo,
-  type AgentReplyMessageScope,
-  type StoredAgentReplyRow,
-} from "../repositories/agent";
+import { AgentRepo } from "../repositories/agent";
 import { AttachmentsRepo } from "../repositories/attachments";
-import { ConversationsRepo, type ThreadRow } from "../repositories/conversations";
+import { ConversationsRepo } from "../repositories/conversations";
 import { WorkspacesRepo, type InboxContext } from "../repositories/workspaces";
 import { ActivityClient } from "../services/activity-client";
 import { AttachmentsStore } from "../services/attachments-store";
 import { RuntimeConfig } from "../services/runtime-config";
-import { enqueueReplyEmail } from "./email";
-import { parseSchema } from "./request-parsing";
+import { parseSchema, type RequestBody } from "./request-parsing";
 
 const agentNameSchema = z.string().regex(/^[\p{L}\p{N} ._-]{1,80}$/u);
 
@@ -208,80 +203,10 @@ export const getAgentThread = Effect.fn("getAgentThread")(function* (input: {
   };
 });
 
-const ensureAgentReplyAvailable = Effect.fn("ensureAgentReplyAvailable")(function* (input: {
-  readonly thread: ThreadRow;
-  readonly messageId: MessageId;
-  readonly authorName: string;
-  readonly text: string;
-}) {
-  const conversations = yield* ConversationsRepo;
-  const existing = yield* conversations.findMessageById(input.messageId);
-  if (existing?.customerAvailability === "available") {
-    return existing;
-  }
-  if (input.thread.status !== "open") {
-    return yield* new Conflict({ message: "Thread is closed" });
-  }
-  const nowMs = yield* Clock.currentTimeMillis;
-  const scope: AgentReplyMessageScope = {
-    messageId: input.messageId,
-    workspaceId: input.thread.workspaceId,
-    inboxId: input.thread.inboxId,
-    threadId: input.thread.id,
-    nowMs,
-  };
-  const agentRepo = yield* AgentRepo;
-  if (existing === null) {
-    yield* agentRepo.materializeAgentReplyMessage({
-      ...scope,
-      authorName: input.authorName,
-      text: input.text,
-    });
-  } else {
-    yield* agentRepo.recoverAgentReplyMessage(scope);
-  }
-  return yield* conversations.findMessageById(input.messageId);
-});
-
-const resolveExistingAgentReply = Effect.fn("resolveExistingAgentReply")(function* (input: {
-  readonly thread: ThreadRow;
-  readonly stored: StoredAgentReplyRow;
-  readonly canonicalPayload: {
-    readonly threadId: string;
-    readonly text: string;
-    readonly translate: string;
-  };
-  readonly authorName: string;
-  readonly text: string;
-}) {
-  if (!sameAgentReplyRequest(input.stored.request_json, input.canonicalPayload)) {
-    return yield* new Conflict({
-      message: "Idempotency key belongs to another immutable reply",
-    });
-  }
-  const message = yield* ensureAgentReplyAvailable({
-    thread: input.thread,
-    messageId: input.stored.message_id as MessageId,
-    authorName: input.authorName,
-    text: input.text,
-  });
-  if (message?.customerAvailability === "available") {
-    yield* enqueueReplyEmail(input.stored.message_id);
-  }
-  return {
-    messageId: input.stored.message_id,
-    status: message?.customerAvailability === "available" ? "available" : "accepted",
-    acceptance: "existing" as const,
-    workflowStatus: null,
-    processingStatus: message?.processingStatus ?? null,
-    failureCode: message?.failureCode ?? null,
-  };
-});
-
 export const postAgentReply = Effect.fn("postAgentReply")(function* (input: {
   readonly authorization: string | undefined;
   readonly threadId: ThreadId;
-  readonly rawBody: unknown;
+  readonly body: RequestBody;
 }) {
   const auth = yield* authenticateAgent(input.authorization);
   const conversations = yield* ConversationsRepo;
@@ -293,7 +218,7 @@ export const postAgentReply = Effect.fn("postAgentReply")(function* (input: {
   if (thread === null) {
     return yield* new NotFound({ message: "Thread not found" });
   }
-  const request = yield* parseSchema(replySchema, input.rawBody);
+  const request = yield* parseSchema(replySchema, yield* input.body);
   if (request.translate !== "off") {
     return yield* new InvalidRequest({
       message:
@@ -301,61 +226,53 @@ export const postAgentReply = Effect.fn("postAgentReply")(function* (input: {
     });
   }
 
-  const canonicalPayload = {
-    threadId: input.threadId,
-    text: request.text,
-    translate: "off",
-  };
-  const canonicalRequest = JSON.stringify(canonicalPayload);
+  const payload = { threadId: input.threadId, text: request.text, translate: "off" };
   const agentRepo = yield* AgentRepo;
-  let stored = yield* agentRepo.findAgentReply(auth.inbox.inboxId, request.idempotencyKey);
-
-  if (stored === null) {
-    if (thread.status !== "open") {
-      return yield* new Conflict({ message: "Thread is closed" });
+  const findStoredReply = Effect.gen(function* () {
+    const row = yield* agentRepo.findAgentReply(auth.inbox.inboxId, request.idempotencyKey);
+    if (row !== null && !sameAgentReplyRequest(row.request_json, payload)) {
+      return yield* new Conflict({ message: "Idempotency key belongs to another immutable reply" });
     }
-    const messageId = yield* Effect.promise(() =>
+    return row;
+  });
+  const stored = yield* findStoredReply;
+  const messageId =
+    stored?.message_id ??
+    (yield* Effect.promise(() =>
       deriveAgentReplyMessageId({
         inboxId: auth.inbox.inboxId,
         idempotencyKey: request.idempotencyKey,
       }),
-    );
-    const nowMs = yield* Clock.currentTimeMillis;
-    const inserted = yield* agentRepo.persistAgentReplyAtomically({
-      messageId,
-      workspaceId: auth.inbox.workspaceId,
-      inboxId: auth.inbox.inboxId,
-      threadId: input.threadId,
-      idempotencyKey: request.idempotencyKey,
-      canonicalRequest,
-      authorName: auth.name,
-      text: request.text,
-      nowMs,
-    });
-    if (inserted) {
-      yield* enqueueReplyEmail(messageId);
-      return {
-        messageId,
-        status: "available" as const,
-        acceptance: "created" as const,
-        workflowStatus: null,
-        processingStatus: "succeeded" as const,
-        failureCode: null,
-      };
-    }
-    stored = yield* agentRepo.findAgentReply(auth.inbox.inboxId, request.idempotencyKey);
-    if (stored === null) {
-      return yield* new Conflict({ message: "Thread is closed" });
-    }
-  }
-
-  return yield* resolveExistingAgentReply({
-    thread,
-    stored,
-    canonicalPayload,
+    ));
+  const workspaces = yield* WorkspacesRepo;
+  const { created } = yield* agentRepo.publishAgentReply({
+    messageId,
+    workspaceId: auth.inbox.workspaceId,
+    inboxId: auth.inbox.inboxId,
+    threadId: input.threadId,
+    idempotencyKey: request.idempotencyKey,
+    canonicalRequest: JSON.stringify(payload),
     authorName: auth.name,
     text: request.text,
+    nowMs: yield* Clock.currentTimeMillis,
+    email: yield* workspaces.findInboxEmailConfig(auth.inbox.inboxId),
   });
+
+  if (!created && stored === null) {
+    yield* findStoredReply;
+  }
+  const message = yield* conversations.findMessageById(messageId);
+  if (message?.customerAvailability !== "available") {
+    return yield* new Conflict({ message: "Thread is closed" });
+  }
+  return {
+    messageId,
+    status: "available" as const,
+    acceptance: created ? ("created" as const) : ("existing" as const),
+    workflowStatus: null,
+    processingStatus: message.processingStatus,
+    failureCode: message.failureCode,
+  };
 });
 
 export const downloadAgentAttachment = Effect.fn("downloadAgentAttachment")(function* (input: {

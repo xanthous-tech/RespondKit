@@ -1,16 +1,13 @@
 import {
-  WorkflowInstanceIdSchema,
   type AttachmentV1,
   type ClientMessageId,
   type ClientThreadId,
   type Cursor,
   type InboxId,
-  type ListMessagesResponseV1,
-  type ListThreadsResponseV1,
-  type ListThreadStatusesResponseV1,
   type MessageId,
   type ThreadId,
   type VisitorId,
+  type WorkflowInstanceId,
   type WorkspaceId,
 } from "@respondkit/protocol";
 import { and, asc, desc, eq, gt, inArray, lt, lte, or, sql } from "drizzle-orm";
@@ -23,7 +20,7 @@ import {
   toCustomerThreadV1,
   type AgentThreadCursor,
 } from "../../domain/messages";
-import { Conflict, InvalidRequest, StorageError } from "../errors";
+import { Conflict, InvalidRequest } from "../errors";
 import {
   customerTranscriptEntries,
   messages,
@@ -31,8 +28,8 @@ import {
   type MessageRow,
   type ThreadRow,
 } from "../schema/conversations";
-import { visitorCustomers, visitors, type VisitorRow } from "../schema/workspaces";
-import { Db } from "../services/db";
+import { visitorCustomers, visitors } from "../schema/workspaces";
+import { Db, type Sql } from "../services/db";
 
 export type { MessageRow, ThreadRow };
 
@@ -43,7 +40,6 @@ export interface CreateThreadInput {
   readonly visitorId: VisitorId;
   readonly clientThreadId: ClientThreadId;
   readonly createdAt: Date;
-  readonly customerLanguage?: string | null;
 }
 
 export interface CreateCustomerMessageInput {
@@ -52,16 +48,10 @@ export interface CreateCustomerMessageInput {
   readonly inboxId: InboxId;
   readonly threadId: ThreadId;
   readonly clientMessageId: ClientMessageId;
+  readonly workflowInstanceId: WorkflowInstanceId;
   readonly acceptedAt: Date;
   readonly originalText: string;
   readonly attachments?: readonly AttachmentV1[];
-  readonly localeHint?: string | null;
-}
-
-export interface CustomerMessageCreationResult {
-  readonly inserted: boolean;
-  readonly immutablePayloadMatches: boolean;
-  readonly message: MessageRow;
 }
 
 export interface ListCustomerThreadsInput {
@@ -98,87 +88,38 @@ function messageScope(input: {
   );
 }
 
-export class ConversationsRepo extends Context.Service<
-  ConversationsRepo,
+function insertAvailableEntry(client: Sql, scope: ReturnType<typeof messageScope>) {
+  return client
+    .insert(customerTranscriptEntries)
+    .select(
+      client
+        .select({
+          rowId: sql<number>`null`.as("row_id"),
+          workspaceId: messages.workspaceId,
+          inboxId: messages.inboxId,
+          threadId: messages.threadId,
+          messageId: messages.id,
+          processingGeneration: messages.processingGeneration,
+          eventKind: sql<"available">`'available'`.as("event_kind"),
+          eventAt: messages.updatedAt,
+        })
+        .from(messages)
+        .where(
+          and(
+            scope,
+            eq(messages.processingStatus, "succeeded"),
+            eq(messages.customerAvailability, "available"),
+            sql`${messages.customerVisibleText} is not null`,
+          ),
+        ),
+    )
+    .onConflictDoNothing();
+}
+
+export class ConversationsRepo extends Context.Service<ConversationsRepo>()(
+  "respondkit/ConversationsRepo",
   {
-    readonly createThread: (
-      input: CreateThreadInput,
-    ) => Effect.Effect<ThreadRow, StorageError | Conflict>;
-    readonly findThreadById: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-    }) => Effect.Effect<ThreadRow | null, StorageError>;
-    readonly findOwnedThread: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-      readonly visitorId: VisitorId;
-      readonly customerId?: string;
-    }) => Effect.Effect<ThreadRow | null, StorageError>;
-    readonly createCustomerMessage: (
-      input: CreateCustomerMessageInput,
-    ) => Effect.Effect<CustomerMessageCreationResult, StorageError | Conflict>;
-    readonly recoverCustomerMessage: (
-      message: MessageRow,
-      recoveredAt: Date,
-    ) => Effect.Effect<MessageRow, StorageError>;
-    readonly findCustomerMessageByClientId: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-      readonly clientMessageId: ClientMessageId;
-    }) => Effect.Effect<MessageRow | null, StorageError>;
-    readonly findMessageById: (
-      messageId: MessageId,
-    ) => Effect.Effect<MessageRow | null, StorageError>;
-    readonly listCustomerMessages: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-      readonly after?: Cursor;
-      readonly limit?: number;
-    }) => Effect.Effect<ListMessagesResponseV1, StorageError | InvalidRequest | Conflict>;
-    readonly listCustomerThreads: (
-      input: ListCustomerThreadsInput,
-    ) => Effect.Effect<ListThreadsResponseV1, StorageError>;
-    readonly listCustomerThreadStatuses: (
-      input: ListCustomerThreadsInput,
-    ) => Effect.Effect<ListThreadStatusesResponseV1, StorageError>;
-    readonly acknowledgeCustomerRead: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-      readonly cursor: Cursor;
-    }) => Effect.Effect<boolean, StorageError | InvalidRequest>;
-    readonly listAgentThreads: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly state?: "open" | "closed";
-      readonly cursor?: AgentThreadCursor;
-      readonly limit: number;
-    }) => Effect.Effect<
-      {
-        readonly rows: readonly { readonly thread: ThreadRow; readonly visitor: VisitorRow }[];
-        readonly hasMore: boolean;
-      },
-      StorageError
-    >;
-    readonly listAgentThreadMessages: (input: {
-      readonly workspaceId: WorkspaceId;
-      readonly inboxId: InboxId;
-      readonly threadId: ThreadId;
-      readonly cursor: number;
-      readonly limit: number;
-    }) => Effect.Effect<
-      { readonly rows: readonly MessageRow[]; readonly hasMore: boolean },
-      StorageError
-    >;
-  }
->()("respondkit/ConversationsRepo") {
-  static layer = Layer.effect(
-    ConversationsRepo,
-    Effect.gen(function* () {
+    make: Effect.gen(function* () {
       const db = yield* Db;
 
       const createThread = Effect.fn("ConversationsRepo.createThread")(function* (
@@ -193,8 +134,6 @@ export class ConversationsRepo extends Context.Service<
               inboxId: input.inboxId,
               visitorId: input.visitorId,
               clientThreadId: input.clientThreadId,
-              customerLanguage: input.customerLanguage,
-              customerLanguageUpdatedAt: input.customerLanguage == null ? null : input.createdAt,
               createdAt: input.createdAt,
               updatedAt: input.createdAt,
               lastActivityAt: input.createdAt,
@@ -321,7 +260,6 @@ export class ConversationsRepo extends Context.Service<
             threadId: message.threadId,
             messageId: message.id,
           });
-          const acceptedAtMs = message.acceptedAt.getTime();
 
           const [updated] = yield* db.batch("conversations.recoverCustomerMessage", (client) => [
             client
@@ -343,42 +281,7 @@ export class ConversationsRepo extends Context.Service<
                 ),
               )
               .returning(),
-            client
-              .insert(customerTranscriptEntries)
-              .select(
-                client
-                  .select({
-                    rowId: sql<number>`null`.as("row_id"),
-                    workspaceId: messages.workspaceId,
-                    inboxId: messages.inboxId,
-                    threadId: messages.threadId,
-                    messageId: messages.id,
-                    processingGeneration: messages.processingGeneration,
-                    eventKind: sql<"available">`'available'`.as("event_kind"),
-                    eventAt: messages.updatedAt,
-                  })
-                  .from(messages)
-                  .where(
-                    and(
-                      scope,
-                      eq(messages.processingStatus, "succeeded"),
-                      eq(messages.customerAvailability, "available"),
-                      sql`${messages.customerVisibleText} is not null`,
-                    ),
-                  ),
-              )
-              .onConflictDoNothing(),
-            client
-              .update(threads)
-              .set({
-                lastActivityAt: sql`max(${threads.lastActivityAt}, ${acceptedAtMs})`,
-                updatedAt: sql`max(${threads.updatedAt}, ${acceptedAtMs})`,
-                lastCustomerAt: sql`case
-                  when ${threads.lastCustomerAt} is null then ${acceptedAtMs}
-                  else max(${threads.lastCustomerAt}, ${acceptedAtMs})
-                end`,
-              })
-              .where(threadScope(message)),
+            insertAvailableEntry(client, scope),
           ]);
 
           if (updated[0] !== undefined) {
@@ -396,24 +299,6 @@ export class ConversationsRepo extends Context.Service<
         input: CreateCustomerMessageInput,
       ) {
         const attachments = input.attachments ? [...input.attachments] : [];
-        const workflowInstanceId = WorkflowInstanceIdSchema.safeParse(input.id);
-        if (!workflowInstanceId.success) {
-          return yield* new StorageError({
-            operation: "conversations.parseWorkflowInstanceId",
-            cause: workflowInstanceId.error,
-          });
-        }
-        const canonicalAcceptedAt = sql<number>`coalesce(
-          (select ${messages.acceptedAt}
-            from ${messages}
-            where ${messages.id} = ${input.id}
-              and ${messages.workspaceId} = ${input.workspaceId}
-              and ${messages.inboxId} = ${input.inboxId}
-              and ${messages.threadId} = ${input.threadId}
-            limit 1),
-          ${threads.lastActivityAt}
-        )`;
-
         const [inserted] = yield* db.batch("conversations.createCustomerMessage", (client) => [
           client
             .insert(messages)
@@ -423,13 +308,13 @@ export class ConversationsRepo extends Context.Service<
               inboxId: input.inboxId,
               threadId: input.threadId,
               clientMessageId: input.clientMessageId,
-              workflowInstanceId: workflowInstanceId.data,
+              workflowInstanceId: input.workflowInstanceId,
               direction: "customer_to_operator",
               originalText: input.originalText,
               attachments,
               originalLanguage: null,
               customerVisibleText: input.originalText,
-              customerVisibleLanguage: input.localeHint ?? null,
+              customerVisibleLanguage: null,
               operatorVisibleText: input.originalText,
               acceptedAt: input.acceptedAt,
               processingGeneration: 1,
@@ -442,47 +327,15 @@ export class ConversationsRepo extends Context.Service<
             })
             .onConflictDoNothing()
             .returning(),
-          client
-            .insert(customerTranscriptEntries)
-            .select(
-              client
-                .select({
-                  rowId: sql<number>`null`.as("row_id"),
-                  workspaceId: messages.workspaceId,
-                  inboxId: messages.inboxId,
-                  threadId: messages.threadId,
-                  messageId: messages.id,
-                  processingGeneration: messages.processingGeneration,
-                  eventKind: sql<"available">`'available'`.as("event_kind"),
-                  eventAt: messages.updatedAt,
-                })
-                .from(messages)
-                .where(
-                  and(
-                    messageScope({
-                      workspaceId: input.workspaceId,
-                      inboxId: input.inboxId,
-                      threadId: input.threadId,
-                      messageId: input.id,
-                    }),
-                    eq(messages.processingGeneration, 1),
-                    eq(messages.processingStatus, "succeeded"),
-                    sql`${messages.customerVisibleText} is not null`,
-                  ),
-                ),
-            )
-            .onConflictDoNothing(),
-          client
-            .update(threads)
-            .set({
-              lastActivityAt: sql`max(${threads.lastActivityAt}, ${canonicalAcceptedAt})`,
-              updatedAt: sql`max(${threads.updatedAt}, ${canonicalAcceptedAt})`,
-              lastCustomerAt: sql`case
-                when ${threads.lastCustomerAt} is null then ${canonicalAcceptedAt}
-                else max(${threads.lastCustomerAt}, ${canonicalAcceptedAt})
-              end`,
-            })
-            .where(threadScope(input)),
+          insertAvailableEntry(
+            client,
+            messageScope({
+              workspaceId: input.workspaceId,
+              inboxId: input.inboxId,
+              threadId: input.threadId,
+              messageId: input.id,
+            }),
+          ),
         ]);
 
         const created = inserted[0];
@@ -791,5 +644,7 @@ export class ConversationsRepo extends Context.Service<
         listAgentThreadMessages,
       };
     }),
-  );
+  },
+) {
+  static readonly layer = Layer.effect(ConversationsRepo, ConversationsRepo.make);
 }

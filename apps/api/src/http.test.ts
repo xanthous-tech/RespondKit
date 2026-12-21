@@ -109,10 +109,10 @@ describe("customer HTTP API", () => {
         clientMessageId,
         direction: "customer_to_operator",
         text,
-        language: "my-MM",
         state: "available",
       }),
     );
+    expect(acceptance.message).not.toHaveProperty("language");
 
     const row = await env.DB.prepare(
       `SELECT processing_status, customer_availability, operator_projection_status,
@@ -128,7 +128,7 @@ describe("customer HTTP API", () => {
       discord_audit_status: "not_applicable",
       customer_visible_text: text,
       operator_visible_text: text,
-      workflow_instance_id: acceptance.messageId,
+      workflow_instance_id: expect.stringMatching(/^customer_/),
     });
 
     const threadRow = await env.DB.prepare(

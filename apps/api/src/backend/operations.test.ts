@@ -71,10 +71,10 @@ describe("Effect operations", () => {
         const opResult = yield* postAgentReply({
           authorization: `Bearer ${agentToken}`,
           threadId: closedCustomer.threadId as ThreadId,
-          rawBody: {
+          body: Effect.succeed({
             text: "Published before audit failed",
             idempotencyKey: "idem_closed_avail_failed",
-          },
+          }),
         }).pipe(Effect.provide(buildBackendLayer(apiEnv)));
 
         expect(opResult).toEqual({
@@ -110,10 +110,10 @@ describe("Effect operations", () => {
           postAgentReply({
             authorization: `Bearer ${agentToken}`,
             threadId: closedCustomer.threadId as ThreadId,
-            rawBody: {
+            body: Effect.succeed({
               text: "Mutated payload",
               idempotencyKey: "idem_closed_avail_failed",
-            },
+            }),
           }).pipe(Effect.provide(buildBackendLayer(apiEnv))),
         );
         expect(conflictErr).toBeInstanceOf(Conflict);
@@ -148,7 +148,7 @@ describe("Effect operations", () => {
         const created = yield* postAgentReply({
           authorization: `Bearer ${agentToken}`,
           threadId: customer.threadId as ThreadId,
-          rawBody: { text: "Check inbox", idempotencyKey: "email-fail-inject" },
+          body: Effect.succeed({ text: "Check inbox", idempotencyKey: "email-fail-inject" }),
         }).pipe(Effect.provide(buildBackendLayer(apiEnv)));
         expect(created.acceptance).toBe("created");
 
@@ -220,7 +220,7 @@ describe("Effect operations", () => {
         postAgentReply({
           authorization: `Bearer ${agentToken}`,
           threadId: "thread_any" as ThreadId,
-          rawBody: { text: "Hello", idempotencyKey: "k1" },
+          body: Effect.succeed({ text: "Hello", idempotencyKey: "k1" }),
         }).pipe(Effect.provide(buildBackendLayer(brokenEnv))),
       );
       expect(error).toBeInstanceOf(StorageError);
