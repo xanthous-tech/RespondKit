@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { readFileAtCommit, resolveQualityBaseRef } from "./quality-base-ref.mjs";
+
 const workspaceRoot = resolve(import.meta.dirname, "../..");
 const metrics = ["lines", "functions", "branches", "statements"];
 
@@ -35,7 +37,7 @@ function readCoverageFloors(source, path) {
   );
 }
 
-function listCoverageConfigs() {
+function listViteConfigs() {
   const result = git([
     "ls-files",
     "--cached",
@@ -48,45 +50,29 @@ function listCoverageConfigs() {
   if (result.status !== 0) {
     failGit(result);
   }
-  return result.stdout
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .filter((path) => readCoverageFloors(readFileSync(resolve(workspaceRoot, path), "utf8"), path));
+  return result.stdout.trim().split("\n").filter(Boolean);
 }
 
-function resolveBaseRef() {
-  if (process.env.COVERAGE_BASE_REF) {
-    return process.env.COVERAGE_BASE_REF;
-  }
-  const result = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
-  return result.status === 0 ? result.stdout.trim() : undefined;
-}
-
-function readAtRevision(revision, path) {
-  const result = git(["show", `${revision}:${path}`]);
-  return result.status === 0 ? result.stdout : undefined;
-}
-
-function rejectDecreases(configs, baseRef) {
-  if (!baseRef) {
-    return;
-  }
-
-  for (const path of configs) {
-    const baselineSource = readAtRevision(baseRef, path);
+function rejectDecreases(allConfigs, base) {
+  for (const path of allConfigs) {
+    const baselineSource = readFileAtCommit(git, base.commit, path);
     if (!baselineSource) {
       continue;
     }
     const baseline = readCoverageFloors(baselineSource, path);
+    if (!baseline) {
+      continue;
+    }
     const current = readCoverageFloors(readFileSync(resolve(workspaceRoot, path), "utf8"), path);
-    if (!baseline || !current) {
+    if (!current) {
+      console.error(`${path}: coverage thresholds were removed (present in ${base.ref}).`);
+      process.exitCode = 1;
       continue;
     }
     for (const metric of metrics) {
       if (current[metric] < baseline[metric]) {
         console.error(
-          `${path}: ${metric} coverage floor decreased from ${baseline[metric]} to ${current[metric]} (${baseRef}).`,
+          `${path}: ${metric} coverage floor decreased from ${baseline[metric]} to ${current[metric]} (${base.ref} @ ${base.commit.slice(0, 12)}).`,
         );
         process.exitCode = 1;
       }
@@ -94,11 +80,11 @@ function rejectDecreases(configs, baseRef) {
   }
 }
 
-function rejectUncommittedUpdates(configs) {
-  if (configs.length === 0) {
+function rejectUncommittedUpdates(coverageConfigs) {
+  if (coverageConfigs.length === 0) {
     return;
   }
-  const result = git(["diff", "--quiet", "HEAD", "--", ...configs]);
+  const result = git(["diff", "--quiet", "HEAD", "--", ...coverageConfigs]);
   if (result.status === 1) {
     console.error("Coverage updated a floor. Commit the Vite config before pushing.");
     process.exitCode = 1;
@@ -107,6 +93,10 @@ function rejectUncommittedUpdates(configs) {
   }
 }
 
-const configs = listCoverageConfigs();
-rejectDecreases(configs, resolveBaseRef());
-rejectUncommittedUpdates(configs);
+const base = resolveQualityBaseRef(git, ["COVERAGE_BASE_REF", "QUALITY_BASE_REF"]);
+const allConfigs = listViteConfigs();
+const coverageConfigs = allConfigs.filter((path) =>
+  readCoverageFloors(readFileSync(resolve(workspaceRoot, path), "utf8"), path),
+);
+rejectDecreases(allConfigs, base);
+rejectUncommittedUpdates(coverageConfigs);

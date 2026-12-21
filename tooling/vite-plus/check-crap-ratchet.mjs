@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { readFileAtCommit, resolveQualityBaseRef } from "./quality-base-ref.mjs";
+
 const workspaceRoot = resolve(import.meta.dirname, "../..");
 const baselinePath = resolve(import.meta.dirname, "crap-baseline.json");
 const threshold = 20;
@@ -177,26 +179,13 @@ function ratchetPackage(packagePath, report, scores) {
   };
 }
 
-function resolveBaseRef() {
-  const configured =
-    process.env.CRAP_BASE_REF ?? process.env.QUALITY_BASE_REF ?? process.env.COVERAGE_BASE_REF;
-  if (configured) {
-    return configured;
-  }
-  const result = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
-  return result.status === 0 ? result.stdout.trim() : undefined;
-}
-
-function rejectBaselineIncreases(baseline, baseRef) {
-  if (!baseRef) {
-    return true;
-  }
+function rejectBaselineIncreases(baseline, base) {
   const relativePath = "tooling/vite-plus/crap-baseline.json";
-  const result = git(["show", `${baseRef}:${relativePath}`]);
-  if (result.status !== 0) {
+  const previousSource = readFileAtCommit(git, base.commit, relativePath);
+  if (previousSource === undefined) {
     return true;
   }
-  const previous = readBaseline(result.stdout);
+  const previous = readBaseline(previousSource);
   let passed = true;
   for (const { path, strict } of packages) {
     if (strict) {
@@ -206,11 +195,13 @@ function rejectBaselineIncreases(baseline, baseRef) {
     for (const [key, score] of Object.entries(baseline.packages[path] ?? {})) {
       const previousScore = previousScores[key];
       if (previousScore === undefined) {
-        console.error(`${path}: the CRAP baseline cannot add ${key} at ${score}.`);
+        console.error(
+          `${path}: the CRAP baseline cannot add ${key} at ${score} (${base.ref} @ ${base.commit.slice(0, 12)}).`,
+        );
         passed = false;
       } else if (score > previousScore) {
         console.error(
-          `${path}: the CRAP baseline for ${key} increased from ${previousScore} to ${score}.`,
+          `${path}: the CRAP baseline for ${key} increased from ${previousScore} to ${score} (${base.ref} @ ${base.commit.slice(0, 12)}).`,
         );
         passed = false;
       }
@@ -231,6 +222,8 @@ function baselineIsDirty() {
   }
   return Boolean(result.stdout.trim());
 }
+
+const base = resolveQualityBaseRef(git, ["CRAP_BASE_REF", "QUALITY_BASE_REF", "COVERAGE_BASE_REF"]);
 
 const reports = new Map();
 for (const { path } of packages) {
@@ -255,7 +248,7 @@ for (const { path, strict } of packages) {
   baseline.packages[path] = result.scores;
 }
 
-passed = rejectBaselineIncreases(baseline, resolveBaseRef()) && passed;
+passed = rejectBaselineIncreases(baseline, base) && passed;
 
 writeBaseline(baseline);
 for (const { path } of packages) {
