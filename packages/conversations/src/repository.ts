@@ -1,16 +1,16 @@
-import type {
-  AttachmentV1,
-  ClientMessageId,
-  ClientThreadId,
-  Cursor,
-  InboxId,
-  ListMessagesResponseV1,
-  MessageId,
-  MessageV1,
-  ThreadId,
-  VisitorId,
-  WorkflowInstanceId,
-  WorkspaceId,
+import {
+  WorkflowInstanceIdSchema,
+  type AttachmentV1,
+  type ClientMessageId,
+  type ClientThreadId,
+  type Cursor,
+  type InboxId,
+  type ListMessagesResponseV1,
+  type MessageId,
+  type MessageV1,
+  type ThreadId,
+  type VisitorId,
+  type WorkspaceId,
 } from "@respondkit/protocol";
 import { visitorCustomers } from "@respondkit/workspaces";
 import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
@@ -208,7 +208,7 @@ export async function createCustomerMessage(
         inboxId: input.inboxId,
         threadId: input.threadId,
         clientMessageId: input.clientMessageId,
-        workflowInstanceId: input.id as unknown as WorkflowInstanceId,
+        workflowInstanceId: WorkflowInstanceIdSchema.parse(input.id),
         direction: "customer_to_operator",
         originalText: input.originalText,
         attachments,
@@ -294,11 +294,98 @@ export async function createCustomerMessage(
     canonical.originalText === input.originalText &&
     JSON.stringify(canonical.attachments) === JSON.stringify(attachments);
 
+  const resolved = immutablePayloadMatches
+    ? await recoverCustomerMessage(db, canonical, input.acceptedAt)
+    : canonical;
+
   return {
     inserted: false,
     immutablePayloadMatches,
-    message: canonical,
+    message: resolved,
   };
+}
+
+export async function recoverCustomerMessage(
+  db: DrizzleD1Database,
+  message: MessageRow,
+  recoveredAt: Date,
+): Promise<MessageRow> {
+  if (message.processingStatus === "succeeded" && message.customerAvailability === "available") {
+    return message;
+  }
+
+  const scope = messageScope({
+    workspaceId: message.workspaceId,
+    inboxId: message.inboxId,
+    threadId: message.threadId,
+    messageId: message.id,
+  });
+  const acceptedAtMs = message.acceptedAt.getTime();
+
+  const [updated] = await db.batch([
+    db
+      .update(messages)
+      .set({
+        processingGeneration: sql`${messages.processingGeneration} + 1`,
+        customerVisibleText: sql`coalesce(${messages.customerVisibleText}, ${messages.originalText})`,
+        operatorVisibleText: sql`coalesce(${messages.operatorVisibleText}, ${messages.originalText})`,
+        processingStatus: "succeeded",
+        customerAvailability: "available",
+        failureStage: null,
+        failureCode: null,
+        updatedAt: recoveredAt,
+      })
+      .where(
+        and(
+          scope,
+          sql`(${messages.processingStatus} != 'succeeded' or ${messages.customerAvailability} != 'available')`,
+        ),
+      )
+      .returning(),
+    db
+      .insert(customerTranscriptEntries)
+      .select(
+        db
+          .select({
+            rowId: sql<number>`null`.as("row_id"),
+            workspaceId: messages.workspaceId,
+            inboxId: messages.inboxId,
+            threadId: messages.threadId,
+            messageId: messages.id,
+            processingGeneration: messages.processingGeneration,
+            eventKind: sql<"available">`'available'`.as("event_kind"),
+            eventAt: messages.updatedAt,
+          })
+          .from(messages)
+          .where(
+            and(
+              scope,
+              eq(messages.processingStatus, "succeeded"),
+              eq(messages.customerAvailability, "available"),
+              sql`${messages.customerVisibleText} is not null`,
+            ),
+          ),
+      )
+      .onConflictDoNothing(),
+    db
+      .update(threads)
+      .set({
+        lastActivityAt: sql`max(${threads.lastActivityAt}, ${acceptedAtMs})`,
+        updatedAt: sql`max(${threads.updatedAt}, ${acceptedAtMs})`,
+        lastCustomerAt: sql`case
+          when ${threads.lastCustomerAt} is null then ${acceptedAtMs}
+          else max(${threads.lastCustomerAt}, ${acceptedAtMs})
+        end`,
+      })
+      .where(threadScope(message)),
+  ]);
+
+  if (updated[0] !== undefined) {
+    return updated[0];
+  }
+
+  const [current] = await db.select().from(messages).where(scope).limit(1);
+  return current ?? message;
 }
 
 export async function findCustomerMessageByClientId(

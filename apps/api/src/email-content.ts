@@ -114,7 +114,7 @@ export async function emailPreview(parsed: {
   if (preview.length <= 6000) {
     return preview;
   }
-  return `${preview.slice(0, 5900)}\n\n[Email preview truncated; the original email is preserved.]`;
+  return `${preview.slice(0, 5900)}\n\n[Email preview truncated.]`;
 }
 
 export async function storeEmailAttachments(

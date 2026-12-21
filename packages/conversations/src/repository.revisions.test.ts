@@ -26,6 +26,7 @@ import {
   listCustomerMessages,
   listCustomerThreads,
   listCustomerThreadStatuses,
+  recoverCustomerMessage,
 } from "./repository";
 
 const workspaceId = "workspace_1" as WorkspaceId;
@@ -316,5 +317,97 @@ describe("conversations repository", () => {
         cursor: "999" as Cursor,
       }),
     ).toBe(false);
+  });
+
+  it("recovers legacy failed and processing customer messages on replay and preserves conflict protection", async () => {
+    const { db, sqlite } = createTestDatabase();
+    await createThread(db, {
+      id: threadId,
+      workspaceId,
+      inboxId,
+      visitorId,
+      clientThreadId: "client_thread_1" as ClientThreadId,
+      createdAt: new Date(500),
+    });
+
+    sqlite
+      .prepare(
+        `insert into message (
+          id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+          direction, original_text, customer_visible_text, operator_visible_text,
+          accepted_at, processing_generation, processing_status, customer_availability,
+          failure_stage, failure_code, created_at, updated_at
+        ) values (?, ?, ?, ?, ?, ?, 'customer_to_operator', 'Retry me', 'Retry me', null, 1000, 1, 'failed', 'available', 'discord_projection', 'discord_500', 1000, 1000)`,
+      )
+      .run("msg_legacy_failed", workspaceId, inboxId, threadId, "cmsg_failed", "wf_failed");
+    sqlite
+      .prepare(
+        `insert into customer_transcript_entry (
+          workspace_id, inbox_id, thread_id, message_id, processing_generation, event_kind, event_at
+        ) values (?, ?, ?, 'msg_legacy_failed', 1, 'failed', 1000)`,
+      )
+      .run(workspaceId, inboxId, threadId);
+
+    const beforeRecovery = await listCustomerMessages(db, { workspaceId, inboxId, threadId });
+    expect(beforeRecovery.messages).toEqual([
+      expect.objectContaining({ id: "msg_legacy_failed", state: "failed" }),
+    ]);
+
+    const conflict = await createCustomerMessage(db, {
+      id: "msg_legacy_failed" as MessageId,
+      workspaceId,
+      inboxId,
+      threadId,
+      clientMessageId: "cmsg_failed" as ClientMessageId,
+      acceptedAt: new Date(2_000),
+      originalText: "Different payload",
+    });
+    expect(conflict.inserted).toBe(false);
+    expect(conflict.immutablePayloadMatches).toBe(false);
+    expect(conflict.message.processingStatus).toBe("failed");
+
+    const recovered = await createCustomerMessage(db, {
+      id: "msg_legacy_failed" as MessageId,
+      workspaceId,
+      inboxId,
+      threadId,
+      clientMessageId: "cmsg_failed" as ClientMessageId,
+      acceptedAt: new Date(2_500),
+      originalText: "Retry me",
+    });
+    expect(recovered.inserted).toBe(false);
+    expect(recovered.immutablePayloadMatches).toBe(true);
+    expect(recovered.message).toMatchObject({
+      id: "msg_legacy_failed",
+      processingGeneration: 2,
+      processingStatus: "succeeded",
+      customerAvailability: "available",
+      operatorVisibleText: "Retry me",
+      failureStage: null,
+      failureCode: null,
+    });
+
+    const afterRecovery = await listCustomerMessages(db, {
+      workspaceId,
+      inboxId,
+      threadId,
+      after: beforeRecovery.nextCursor,
+    });
+    expect(afterRecovery.messages).toEqual([
+      expect.objectContaining({ id: "msg_legacy_failed", state: "available", text: "Retry me" }),
+    ]);
+
+    const threadAfter = await findThreadById(db, { workspaceId, inboxId, threadId });
+    expect(threadAfter?.lastCustomerAt).toEqual(new Date(1_000));
+    expect(threadAfter?.lastActivityAt).toEqual(new Date(1_000));
+
+    const staleSnapshot = {
+      ...recovered.message,
+      processingStatus: "failed" as const,
+      customerAvailability: "available" as const,
+    };
+    const concurrentFallback = await recoverCustomerMessage(db, staleSnapshot, new Date(3_000));
+    expect(concurrentFallback.processingStatus).toBe("succeeded");
+    expect(concurrentFallback.processingGeneration).toBe(2);
   });
 });

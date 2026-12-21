@@ -1,4 +1,4 @@
-import { findThreadById, messages, threads } from "@respondkit/conversations";
+import { findThreadById, messages, threads, type ThreadRow } from "@respondkit/conversations";
 import {
   customers,
   findInboxByPublicId,
@@ -131,18 +131,142 @@ async function requestJson(request: Request): Promise<unknown> {
   }
 }
 
+interface AgentReplyMessageScope {
+  messageId: string;
+  workspaceId: string;
+  inboxId: string;
+  threadId: string;
+  nowMs: number;
+}
+
+function buildInsertAgentMessageStatement(
+  env: Env,
+  input: AgentReplyMessageScope & { authorName: string; text: string },
+) {
+  return env.DB.prepare(
+    `INSERT INTO message(
+       id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
+       direction,attachments,author_kind,author_name,
+       original_text,original_language,reply_translation,reply_translation_request,
+       customer_visible_text,customer_visible_language,operator_visible_text,
+       accepted_at,processing_generation,processing_status,customer_availability,
+       operator_projection_status,discord_audit_status,created_at,updated_at
+     )
+     SELECT
+       r.message_id,r.workspace_id,r.inbox_id,r.thread_id,NULL,r.message_id,
+       'operator_to_customer','[]','agent',?,
+       ?,NULL,'off','off',
+       ?,NULL,?,
+       ?,1,'succeeded','available',
+       'not_applicable','not_applicable',?,?
+     FROM agent_reply r
+     JOIN thread t ON t.id=r.thread_id AND t.workspace_id=r.workspace_id AND t.inbox_id=r.inbox_id
+     WHERE r.message_id=? AND r.workspace_id=? AND r.inbox_id=? AND r.thread_id=? AND t.status='open'
+     ON CONFLICT DO NOTHING`,
+  ).bind(
+    input.authorName,
+    input.text,
+    input.text,
+    input.text,
+    input.nowMs,
+    input.nowMs,
+    input.nowMs,
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+  );
+}
+
+function buildInsertAvailableTranscriptStatement(env: Env, input: AgentReplyMessageScope) {
+  return env.DB.prepare(
+    `INSERT INTO customer_transcript_entry(
+       workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at
+     )
+     SELECT workspace_id,inbox_id,thread_id,id,processing_generation,'available',updated_at
+     FROM message
+     WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
+       AND processing_status='succeeded'
+       AND customer_availability='available'
+       AND customer_visible_text IS NOT NULL
+     ON CONFLICT DO NOTHING`,
+  ).bind(input.messageId, input.workspaceId, input.inboxId, input.threadId);
+}
+
+function buildUpdateThreadAfterAgentReplyStatement(env: Env, input: AgentReplyMessageScope) {
+  return env.DB.prepare(
+    `UPDATE thread
+     SET
+       last_activity_at = max(last_activity_at, (
+         SELECT accepted_at FROM message
+         WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+       )),
+       updated_at = max(updated_at, (
+         SELECT updated_at FROM message
+         WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+       )),
+       last_agent_at = CASE
+         WHEN last_agent_at IS NULL THEN (
+           SELECT accepted_at FROM message
+           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+         )
+         ELSE max(last_agent_at, (
+           SELECT accepted_at FROM message
+           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+         ))
+       END,
+       latest_reply_cursor = max(
+         latest_reply_cursor,
+         coalesce((
+           SELECT e.row_id FROM message m
+           JOIN customer_transcript_entry e
+             ON e.message_id = m.id
+            AND e.processing_generation = m.processing_generation
+            AND e.event_kind = 'available'
+           WHERE m.id=?
+           LIMIT 1
+         ), latest_reply_cursor)
+       )
+     WHERE id=? AND workspace_id=? AND inbox_id=?
+       AND EXISTS (
+         SELECT 1 FROM message
+         WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
+       )`,
+  ).bind(
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+    input.messageId,
+    input.threadId,
+    input.workspaceId,
+    input.inboxId,
+    input.messageId,
+    input.workspaceId,
+    input.inboxId,
+    input.threadId,
+  );
+}
+
 async function persistAgentReplyAtomically(
   env: Env,
-  input: {
-    messageId: string;
-    workspaceId: string;
-    inboxId: string;
-    threadId: string;
+  input: AgentReplyMessageScope & {
     idempotencyKey: string;
     canonicalRequest: string;
     authorName: string;
     text: string;
-    nowMs: number;
   },
 ): Promise<boolean> {
   const envelopeJson = JSON.stringify({
@@ -173,113 +297,130 @@ async function persistAgentReplyAtomically(
       input.workspaceId,
       input.inboxId,
     ),
-    env.DB.prepare(
-      `INSERT INTO message(
-         id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
-         direction,attachments,author_kind,author_name,
-         original_text,original_language,reply_translation,reply_translation_request,
-         customer_visible_text,customer_visible_language,operator_visible_text,
-         accepted_at,processing_generation,processing_status,customer_availability,
-         operator_projection_status,discord_audit_status,created_at,updated_at
-       )
-       SELECT
-         r.message_id,r.workspace_id,r.inbox_id,r.thread_id,NULL,r.message_id,
-         'operator_to_customer','[]','agent',?,
-         ?,NULL,'off','off',
-         ?,NULL,?,
-         ?,1,'succeeded','available',
-         'not_applicable','not_applicable',?,?
-       FROM agent_reply r
-       JOIN thread t ON t.id=r.thread_id AND t.workspace_id=r.workspace_id AND t.inbox_id=r.inbox_id
-       WHERE r.message_id=? AND r.workspace_id=? AND r.inbox_id=? AND r.thread_id=? AND t.status='open'
-       ON CONFLICT DO NOTHING`,
-    ).bind(
-      input.authorName,
-      input.text,
-      input.text,
-      input.text,
-      input.nowMs,
-      input.nowMs,
-      input.nowMs,
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-    ),
-    env.DB.prepare(
-      `INSERT INTO customer_transcript_entry(
-         workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at
-       )
-       SELECT workspace_id,inbox_id,thread_id,id,processing_generation,'available',updated_at
-       FROM message
-       WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
-         AND processing_generation=1
-         AND customer_availability='available'
-         AND customer_visible_text IS NOT NULL
-       ON CONFLICT DO NOTHING`,
-    ).bind(input.messageId, input.workspaceId, input.inboxId, input.threadId),
-    env.DB.prepare(
-      `UPDATE thread
-       SET
-         last_activity_at = max(last_activity_at, (
-           SELECT accepted_at FROM message
-           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
-         )),
-         updated_at = max(updated_at, (
-           SELECT accepted_at FROM message
-           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
-         )),
-         last_agent_at = CASE
-           WHEN last_agent_at IS NULL THEN (
-             SELECT accepted_at FROM message
-             WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
-           )
-           ELSE max(last_agent_at, (
-             SELECT accepted_at FROM message
-             WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
-           ))
-         END,
-         latest_reply_cursor = max(
-           latest_reply_cursor,
-           coalesce((
-             SELECT row_id FROM customer_transcript_entry
-             WHERE message_id=? AND processing_generation=1 AND event_kind='available' LIMIT 1
-           ), latest_reply_cursor)
-         )
-       WHERE id=? AND workspace_id=? AND inbox_id=?
-         AND EXISTS (
-           SELECT 1 FROM message
-           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
-         )`,
-    ).bind(
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-      input.messageId,
-      input.threadId,
-      input.workspaceId,
-      input.inboxId,
-      input.messageId,
-      input.workspaceId,
-      input.inboxId,
-      input.threadId,
-    ),
+    buildInsertAgentMessageStatement(env, input),
+    buildInsertAvailableTranscriptStatement(env, input),
+    buildUpdateThreadAfterAgentReplyStatement(env, input),
   ]);
 
   return (insertedReply?.results?.length ?? 0) > 0;
+}
+
+async function materializeAgentReplyMessage(
+  env: Env,
+  input: AgentReplyMessageScope & { authorName: string; text: string },
+): Promise<void> {
+  await env.DB.batch([
+    buildInsertAgentMessageStatement(env, input),
+    buildInsertAvailableTranscriptStatement(env, input),
+    buildUpdateThreadAfterAgentReplyStatement(env, input),
+  ]);
+}
+
+async function recoverAgentReplyMessage(env: Env, input: AgentReplyMessageScope): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE message
+       SET
+         processing_generation = processing_generation + 1,
+         customer_visible_text = coalesce(customer_visible_text, original_text),
+         operator_visible_text = coalesce(operator_visible_text, original_text),
+         processing_status = 'succeeded',
+         customer_availability = 'available',
+         failure_stage = NULL,
+         failure_code = NULL,
+         updated_at = ?
+       WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
+         AND (processing_status != 'succeeded' OR customer_availability != 'available')
+         AND EXISTS (
+           SELECT 1 FROM thread t
+           WHERE t.id=? AND t.workspace_id=? AND t.inbox_id=? AND t.status='open'
+         )`,
+    ).bind(
+      input.nowMs,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+      input.threadId,
+      input.workspaceId,
+      input.inboxId,
+    ),
+    buildInsertAvailableTranscriptStatement(env, input),
+    buildUpdateThreadAfterAgentReplyStatement(env, input),
+  ]);
+}
+
+async function ensureAgentReplyAvailable(
+  env: Env,
+  db: ReturnType<typeof createDatabase>,
+  input: {
+    thread: ThreadRow;
+    messageId: string;
+    authorName: string;
+    text: string;
+  },
+) {
+  const loadMessage = () =>
+    db.select().from(messages).where(eq(messages.id, input.messageId)).get();
+  const existing = await loadMessage();
+  if (existing?.processingStatus === "succeeded" && existing.customerAvailability === "available") {
+    return existing;
+  }
+  if (input.thread.status !== "open") {
+    throw new HTTPException(409, { message: "Thread is closed" });
+  }
+  const scope: AgentReplyMessageScope = {
+    messageId: input.messageId,
+    workspaceId: input.thread.workspaceId,
+    inboxId: input.thread.inboxId,
+    threadId: input.thread.id,
+    nowMs: Date.now(),
+  };
+  if (!existing) {
+    await materializeAgentReplyMessage(env, {
+      ...scope,
+      authorName: input.authorName,
+      text: input.text,
+    });
+  } else {
+    await recoverAgentReplyMessage(env, scope);
+  }
+  return loadMessage();
+}
+
+async function resolveExistingAgentReply(
+  env: Env,
+  db: ReturnType<typeof createDatabase>,
+  input: {
+    thread: ThreadRow;
+    stored: { message_id: string; request_json: string };
+    canonicalPayload: { threadId: string; text: string; translate: string };
+    authorName: string;
+    text: string;
+  },
+) {
+  if (!sameReplyRequest(input.stored.request_json, input.canonicalPayload)) {
+    throw new HTTPException(409, {
+      message: "Idempotency key belongs to another immutable reply",
+    });
+  }
+  const message = await ensureAgentReplyAvailable(env, db, {
+    thread: input.thread,
+    messageId: input.stored.message_id,
+    authorName: input.authorName,
+    text: input.text,
+  });
+  if (message?.customerAvailability === "available") {
+    await enqueueReplyEmail(env, input.stored.message_id);
+  }
+  return {
+    messageId: input.stored.message_id,
+    status: message?.customerAvailability === "available" ? "available" : "accepted",
+    acceptance: "existing" as const,
+    workflowStatus: null,
+    processingStatus: message?.processingStatus ?? null,
+    failureCode: message?.failureCode ?? null,
+  };
 }
 
 async function fetchThreadActivity(
@@ -516,28 +657,14 @@ export function createAgentApp() {
       }
     }
 
-    if (!sameReplyRequest(stored.request_json, canonicalPayload)) {
-      throw new HTTPException(409, {
-        message: "Idempotency key belongs to another immutable reply",
-      });
-    }
-    const message = await db
-      .select()
-      .from(messages)
-      .where(eq(messages.id, stored.message_id))
-      .get();
-    if (message?.customerAvailability === "available") {
-      await enqueueReplyEmail(c.env, stored.message_id);
-    }
     return c.json(
-      {
-        messageId: stored.message_id,
-        status: message?.customerAvailability === "available" ? "available" : "accepted",
-        acceptance: "existing",
-        workflowStatus: null,
-        processingStatus: message?.processingStatus ?? null,
-        failureCode: message?.failureCode ?? null,
-      },
+      await resolveExistingAgentReply(c.env, db, {
+        thread,
+        stored,
+        canonicalPayload,
+        authorName: auth.name,
+        text: request.text,
+      }),
       202,
     );
   });

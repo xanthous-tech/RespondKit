@@ -59,12 +59,26 @@ it("upgrades existing 0008 data through 0013 preserving transcripts and backfill
       "SELECT original_text,author_kind FROM message WHERE id='legacy-customer'",
     ).first(),
   ).toEqual({ original_text: "Existing question", author_kind: null });
+  const latestLegacyOperatorCursor = await env.DB.prepare(
+    `SELECT max(e.row_id) AS cursor
+     FROM customer_transcript_entry e
+     JOIN message m ON m.id = e.message_id
+     WHERE e.thread_id = 'legacy-thread'
+       AND e.event_kind = 'available'
+       AND m.direction = 'operator_to_customer'`,
+  ).first<{ cursor: number }>();
+  expect(latestLegacyOperatorCursor?.cursor).toBeGreaterThanOrEqual(2);
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability FROM message WHERE id='legacy-customer'",
+    ).first(),
+  ).toEqual({ processing_status: "succeeded", customer_availability: "available" });
   expect(
     await env.DB.prepare(
       "SELECT latest_reply_cursor,last_customer_at,last_operator_at,last_agent_at FROM thread WHERE id='legacy-thread'",
     ).first(),
   ).toEqual({
-    latest_reply_cursor: 1,
+    latest_reply_cursor: latestLegacyOperatorCursor!.cursor,
     last_customer_at: 500,
     last_operator_at: 1500,
     last_agent_at: null,
@@ -240,9 +254,26 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
   ).results.map((i) => i.name);
   expect(attachmentIndexes).toContain("attachment_message_idx");
 
-  const opReplyEntry = await env.DB.prepare(
-    "SELECT row_id FROM customer_transcript_entry WHERE message_id='op-reply-1'",
-  ).first<{ row_id: number }>();
+  const latestOperatorCursor = await env.DB.prepare(
+    `SELECT max(e.row_id) AS cursor
+     FROM customer_transcript_entry e
+     JOIN message m ON m.id = e.message_id
+     WHERE e.thread_id = ?
+       AND e.event_kind = 'available'
+       AND m.direction = 'operator_to_customer'`,
+  )
+    .bind(customer.threadId)
+    .first<{ cursor: number }>();
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,customer_visible_text FROM message WHERE id='op-pending-1'",
+    ).first(),
+  ).toEqual({
+    processing_status: "succeeded",
+    customer_availability: "available",
+    customer_visible_text: "Pending reply",
+  });
 
   const backfilled = await env.DB.prepare(
     "SELECT latest_reply_cursor,last_customer_at,last_operator_at,last_agent_at FROM thread WHERE id=?",
@@ -250,7 +281,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
     .bind(customer.threadId)
     .first();
   expect(backfilled).toEqual({
-    latest_reply_cursor: opReplyEntry!.row_id,
+    latest_reply_cursor: latestOperatorCursor!.cursor,
     last_customer_at: 1400,
     last_operator_at: 1650,
     last_agent_at: 1500,
@@ -325,4 +356,264 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
   await env.DB.prepare("UPDATE email_delivery SET due_at=0").run();
   await deliverPendingEmails(apiEnv);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("promotes untranslated in-flight messages, fails translated in-flight replies, preserves failed customer rows, and materializes untranslated open agent_reply rows in 0013", async () => {
+  await reset();
+  await applyD1Migrations(
+    env.DB,
+    __D1_MIGRATIONS__.filter((migration) => migration.name < "0013"),
+  );
+  await seedTopology();
+
+  const visitorId = "vis_0013_legacy";
+  const openThreadId = "thr_0013_open";
+  const closedThreadId = "thr_0013_closed";
+
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO visitor(id,workspace_id,inbox_id,installation_id,email) VALUES (?,?,?,'inst_0013','legacy0013@example.test')",
+    ).bind(visitorId, TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId),
+    env.DB.prepare(
+      "INSERT INTO thread(id,workspace_id,inbox_id,visitor_id,client_thread_id,status,created_at,updated_at,last_activity_at) VALUES (?,?,?,?,'ct_open','open',1000,1500,1500)",
+    ).bind(openThreadId, TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, visitorId),
+    env.DB.prepare(
+      "INSERT INTO thread(id,workspace_id,inbox_id,visitor_id,client_thread_id,status,created_at,updated_at,last_activity_at,closed_at) VALUES (?,?,?,?,'ct_closed','closed',1000,1200,1200,1200)",
+    ).bind(closedThreadId, TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, visitorId),
+  ]);
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO message(
+        id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
+        direction,original_text,customer_visible_text,operator_visible_text,
+        accepted_at,processing_status,customer_availability,created_at,updated_at
+      ) VALUES ('cust-processing',?,?,?,'cm_proc','wf_proc','customer_to_operator','In-flight question','In-flight question',NULL,2000,'processing','available',2000,2000)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO customer_transcript_entry(
+        workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at
+      ) VALUES (?,?,?,'cust-processing',1,'processing',2000)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO message(
+        id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
+        direction,original_text,customer_visible_text,operator_visible_text,
+        accepted_at,processing_status,customer_availability,created_at,updated_at
+      ) VALUES ('cust-retrying',?,?,?,'cm_retry','wf_retry','customer_to_operator','Retrying question','Retrying question',NULL,2100,'retrying','available',2100,2100)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO message(
+        id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
+        direction,original_text,customer_visible_text,operator_visible_text,
+        accepted_at,processing_status,customer_availability,failure_stage,failure_code,created_at,updated_at
+      ) VALUES ('cust-failed',?,?,?,'cm_fail','wf_fail','customer_to_operator','Failed question','Failed question',NULL,2200,'failed','available','discord_projection','discord_500',2200,2200)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO customer_transcript_entry(
+        workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at
+      ) VALUES (?,?,?,'cust-failed',1,'failed',2200)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO message(
+        id,workspace_id,inbox_id,thread_id,workflow_instance_id,
+        direction,author_kind,original_text,reply_translation,reply_translation_request,
+        customer_visible_text,operator_visible_text,
+        accepted_at,processing_status,customer_availability,created_at,updated_at
+      ) VALUES ('op-untranslated',?,?,?,'wf_op_raw','operator_to_customer','operator','Direct operator reply','off','off',NULL,'Direct operator reply',2300,'processing','pending',2300,2300)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO message(
+        id,workspace_id,inbox_id,thread_id,workflow_instance_id,
+        direction,author_kind,original_text,reply_translation,reply_translation_request,
+        customer_visible_text,operator_visible_text,
+        accepted_at,processing_status,customer_availability,created_at,updated_at
+      ) VALUES ('op-translated',?,?,?,'wf_op_si','operator_to_customer','operator','Needs Sinhala translation','Sinhala','Sinhala',NULL,'Needs Sinhala translation',2400,'processing','pending',2400,2400)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openThreadId),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(
+        message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at
+      ) VALUES ('msg_agent_open_untranslated',?,?,?,'idem_open_raw',?,?,2600)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      openThreadId,
+      JSON.stringify({
+        threadId: openThreadId,
+        text: "Unmaterialized agent reply",
+        translate: "off",
+      }),
+      JSON.stringify({
+        originalText: "Unmaterialized agent reply",
+        replyTranslation: "off",
+        replyTranslationRequest: "off",
+        agent: { name: "LegacyBot" },
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(
+        message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at
+      ) VALUES ('msg_agent_open_translated',?,?,?,'idem_open_si',?,?,2700)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      openThreadId,
+      JSON.stringify({
+        threadId: openThreadId,
+        text: "Do not publish untranslated",
+        translate: "Sinhala",
+      }),
+      JSON.stringify({
+        originalText: "Do not publish untranslated",
+        replyTranslation: "Sinhala",
+        replyTranslationRequest: "Sinhala",
+        agent: { name: "LegacyBot" },
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(
+        message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at
+      ) VALUES ('msg_agent_closed_untranslated',?,?,?,'idem_closed_raw',?,?,2800)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      closedThreadId,
+      JSON.stringify({
+        threadId: closedThreadId,
+        text: "Closed thread reply",
+        translate: "off",
+      }),
+      JSON.stringify({
+        originalText: "Closed thread reply",
+        replyTranslation: "off",
+        agent: { name: "LegacyBot" },
+      }),
+    ),
+  ]);
+
+  await applyD1Migrations(env.DB, __D1_MIGRATIONS__);
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,customer_visible_text,operator_visible_text,failure_stage,failure_code FROM message WHERE id='cust-processing'",
+    ).first(),
+  ).toEqual({
+    processing_status: "succeeded",
+    customer_availability: "available",
+    customer_visible_text: "In-flight question",
+    operator_visible_text: "In-flight question",
+    failure_stage: null,
+    failure_code: null,
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT event_kind FROM customer_transcript_entry WHERE message_id='cust-processing' ORDER BY row_id",
+    ).all(),
+  ).toMatchObject({
+    results: [{ event_kind: "processing" }, { event_kind: "available" }],
+  });
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,operator_visible_text FROM message WHERE id='cust-retrying'",
+    ).first(),
+  ).toEqual({
+    processing_status: "succeeded",
+    customer_availability: "available",
+    operator_visible_text: "Retrying question",
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) n FROM customer_transcript_entry WHERE message_id='cust-retrying' AND event_kind='available'",
+    ).first("n"),
+  ).toBe(1);
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,failure_stage,failure_code FROM message WHERE id='cust-failed'",
+    ).first(),
+  ).toEqual({
+    processing_status: "failed",
+    customer_availability: "available",
+    failure_stage: "discord_projection",
+    failure_code: "discord_500",
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) n FROM customer_transcript_entry WHERE message_id='cust-failed' AND event_kind='available'",
+    ).first("n"),
+  ).toBe(0);
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,customer_visible_text,operator_visible_text FROM message WHERE id='op-untranslated'",
+    ).first(),
+  ).toEqual({
+    processing_status: "succeeded",
+    customer_availability: "available",
+    customer_visible_text: "Direct operator reply",
+    operator_visible_text: "Direct operator reply",
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) n FROM customer_transcript_entry WHERE message_id='op-untranslated' AND event_kind='available'",
+    ).first("n"),
+  ).toBe(1);
+
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status,customer_availability,customer_visible_text,failure_stage,failure_code FROM message WHERE id='op-translated'",
+    ).first(),
+  ).toEqual({
+    processing_status: "failed",
+    customer_availability: "not_available",
+    customer_visible_text: null,
+    failure_stage: "translation",
+    failure_code: "translation_removed",
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) n FROM customer_transcript_entry WHERE message_id='op-translated' AND event_kind='available'",
+    ).first("n"),
+  ).toBe(0);
+
+  expect(
+    await env.DB.prepare(
+      "SELECT author_kind,author_name,original_text,customer_visible_text,operator_visible_text,processing_status,customer_availability,accepted_at FROM message WHERE id='msg_agent_open_untranslated'",
+    ).first(),
+  ).toEqual({
+    author_kind: "agent",
+    author_name: "LegacyBot",
+    original_text: "Unmaterialized agent reply",
+    customer_visible_text: "Unmaterialized agent reply",
+    operator_visible_text: "Unmaterialized agent reply",
+    processing_status: "succeeded",
+    customer_availability: "available",
+    accepted_at: 2600,
+  });
+  const agentEntry = await env.DB.prepare(
+    "SELECT row_id FROM customer_transcript_entry WHERE message_id='msg_agent_open_untranslated' AND event_kind='available'",
+  ).first<{ row_id: number }>();
+  expect(agentEntry?.row_id).toBeGreaterThan(0);
+
+  expect(
+    await env.DB.prepare("SELECT id FROM message WHERE id='msg_agent_open_translated'").first(),
+  ).toBeNull();
+  expect(
+    await env.DB.prepare("SELECT id FROM message WHERE id='msg_agent_closed_untranslated'").first(),
+  ).toBeNull();
+
+  const openThread = await env.DB.prepare(
+    "SELECT latest_reply_cursor,last_customer_at,last_operator_at,last_agent_at,last_activity_at,updated_at FROM thread WHERE id=?",
+  )
+    .bind(openThreadId)
+    .first();
+  expect(openThread).toEqual({
+    latest_reply_cursor: agentEntry!.row_id,
+    last_customer_at: 2200,
+    last_operator_at: 2400,
+    last_agent_at: 2600,
+    last_activity_at: 2600,
+    updated_at: 2600,
+  });
 });

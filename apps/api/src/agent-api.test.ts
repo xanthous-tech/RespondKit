@@ -543,3 +543,243 @@ it("handles concurrent POST /v1/agent/threads/:id/replies with the same idempote
       .first("n"),
   ).toBe(1);
 });
+
+it("materializes or recovers legacy agent_reply rows on replay while blocking closed threads and mismatched/translated requests", async () => {
+  const openCustomer = await createCustomerFixture();
+  const closedCustomer = await createCustomerFixture();
+  await env.DB.prepare("UPDATE inbox SET email_config=? WHERE id=?")
+    .bind(
+      JSON.stringify({
+        from: "support@example.test",
+        name: "Example",
+        replyDomain: "example.test",
+        unreadDelaySeconds: 600,
+      }),
+      TEST_TOPOLOGY.inboxId,
+    )
+    .run();
+  await env.DB.prepare("UPDATE thread SET status='closed', closed_at=? WHERE id=?")
+    .bind(Date.now(), closedCustomer.threadId)
+    .run();
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       VALUES ('msg_agent_missing_open',?,?,?,'idem_missing_open',?,'{}',1000)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      openCustomer.threadId,
+      JSON.stringify({
+        threadId: openCustomer.threadId,
+        text: "Recovered missing",
+        translate: "off",
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       VALUES ('msg_agent_missing_closed',?,?,?,'idem_missing_closed',?,'{}',1000)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      closedCustomer.threadId,
+      JSON.stringify({
+        threadId: closedCustomer.threadId,
+        text: "Closed missing",
+        translate: "off",
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       VALUES ('msg_agent_missing_translated',?,?,?,'idem_missing_si',?,'{}',1000)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      openCustomer.threadId,
+      JSON.stringify({
+        threadId: openCustomer.threadId,
+        text: "Original English",
+        translate: "Sinhala",
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       VALUES ('msg_agent_legacy_proc',?,?,?,'idem_legacy_proc',?,'{}',1100)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      openCustomer.threadId,
+      JSON.stringify({
+        threadId: openCustomer.threadId,
+        text: "Stuck agent reply",
+        translate: "off",
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO message(
+         id,workspace_id,inbox_id,thread_id,workflow_instance_id,direction,author_kind,author_name,
+         original_text,reply_translation,reply_translation_request,customer_visible_text,operator_visible_text,
+         accepted_at,processing_generation,processing_status,customer_availability,created_at,updated_at
+       ) VALUES ('msg_agent_legacy_proc',?,?,?,'wf_legacy_proc','operator_to_customer','agent','Helper','Stuck agent reply','off','off',NULL,'Stuck agent reply',1100,1,'processing','pending',1100,1100)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, openCustomer.threadId),
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       VALUES ('msg_agent_legacy_fail',?,?,?,'idem_legacy_fail',?,'{}',1200)`,
+    ).bind(
+      TEST_TOPOLOGY.workspaceId,
+      TEST_TOPOLOGY.inboxId,
+      closedCustomer.threadId,
+      JSON.stringify({
+        threadId: closedCustomer.threadId,
+        text: "Failed agent reply",
+        translate: "off",
+      }),
+    ),
+    env.DB.prepare(
+      `INSERT INTO message(
+         id,workspace_id,inbox_id,thread_id,workflow_instance_id,direction,author_kind,author_name,
+         original_text,reply_translation,reply_translation_request,customer_visible_text,operator_visible_text,
+         accepted_at,processing_generation,processing_status,customer_availability,failure_stage,failure_code,created_at,updated_at
+       ) VALUES ('msg_agent_legacy_fail',?,?,?,'wf_legacy_fail','operator_to_customer','agent','Helper','Failed agent reply','off','off',NULL,'Failed agent reply',1200,1,'failed','not_available','publish','publish_failed',1200,1200)`,
+    ).bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId, closedCustomer.threadId),
+  ]);
+
+  expect(
+    (
+      await request(`/threads/${closedCustomer.threadId}/replies`, {
+        text: "Closed missing",
+        idempotencyKey: "idem_missing_closed",
+      })
+    ).status,
+  ).toBe(409);
+  expect(
+    await env.DB.prepare("SELECT id FROM message WHERE id='msg_agent_missing_closed'").first(),
+  ).toBeNull();
+
+  expect(
+    (
+      await request(`/threads/${openCustomer.threadId}/replies`, {
+        text: "Original English",
+        idempotencyKey: "idem_missing_si",
+      })
+    ).status,
+  ).toBe(409);
+  expect(
+    await env.DB.prepare("SELECT id FROM message WHERE id='msg_agent_missing_translated'").first(),
+  ).toBeNull();
+
+  expect(
+    (
+      await request(`/threads/${openCustomer.threadId}/replies`, {
+        text: "Different text",
+        idempotencyKey: "idem_missing_open",
+      })
+    ).status,
+  ).toBe(409);
+  expect(
+    await env.DB.prepare("SELECT id FROM message WHERE id='msg_agent_missing_open'").first(),
+  ).toBeNull();
+
+  const materialized = await request(`/threads/${openCustomer.threadId}/replies`, {
+    text: "Recovered missing",
+    idempotencyKey: "idem_missing_open",
+  });
+  expect(materialized.status).toBe(202);
+  expect(await materialized.json()).toEqual({
+    messageId: "msg_agent_missing_open",
+    status: "available",
+    acceptance: "existing",
+    workflowStatus: null,
+    processingStatus: "succeeded",
+    failureCode: null,
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT customer_visible_text,processing_status,customer_availability FROM message WHERE id='msg_agent_missing_open'",
+    ).first(),
+  ).toEqual({
+    customer_visible_text: "Recovered missing",
+    processing_status: "succeeded",
+    customer_availability: "available",
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) n FROM email_delivery WHERE message_id='msg_agent_missing_open'",
+    ).first("n"),
+  ).toBe(1);
+
+  const healedProc = await request(`/threads/${openCustomer.threadId}/replies`, {
+    text: "Stuck agent reply",
+    idempotencyKey: "idem_legacy_proc",
+  });
+  expect(healedProc.status).toBe(202);
+  expect(await healedProc.json()).toEqual({
+    messageId: "msg_agent_legacy_proc",
+    status: "available",
+    acceptance: "existing",
+    workflowStatus: null,
+    processingStatus: "succeeded",
+    failureCode: null,
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_generation,processing_status,customer_availability,customer_visible_text FROM message WHERE id='msg_agent_legacy_proc'",
+    ).first(),
+  ).toEqual({
+    processing_generation: 2,
+    processing_status: "succeeded",
+    customer_availability: "available",
+    customer_visible_text: "Stuck agent reply",
+  });
+  const procCursor = await env.DB.prepare(
+    "SELECT row_id FROM customer_transcript_entry WHERE message_id='msg_agent_legacy_proc' AND processing_generation=2 AND event_kind='available'",
+  ).first<{ row_id: number }>();
+  expect(procCursor?.row_id).toBeGreaterThan(0);
+  expect(
+    await env.DB.prepare("SELECT latest_reply_cursor FROM thread WHERE id=?")
+      .bind(openCustomer.threadId)
+      .first("latest_reply_cursor"),
+  ).toBe(procCursor!.row_id);
+
+  expect(
+    (
+      await request(`/threads/${closedCustomer.threadId}/replies`, {
+        text: "Failed agent reply",
+        idempotencyKey: "idem_legacy_fail",
+      })
+    ).status,
+  ).toBe(409);
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_status FROM message WHERE id='msg_agent_legacy_fail'",
+    ).first("processing_status"),
+  ).toBe("failed");
+
+  await env.DB.prepare("UPDATE thread SET status='open', closed_at=NULL WHERE id=?")
+    .bind(closedCustomer.threadId)
+    .run();
+  const healedFail = await request(`/threads/${closedCustomer.threadId}/replies`, {
+    text: "Failed agent reply",
+    idempotencyKey: "idem_legacy_fail",
+  });
+  expect(healedFail.status).toBe(202);
+  expect(await healedFail.json()).toEqual({
+    messageId: "msg_agent_legacy_fail",
+    status: "available",
+    acceptance: "existing",
+    workflowStatus: null,
+    processingStatus: "succeeded",
+    failureCode: null,
+  });
+  expect(
+    await env.DB.prepare(
+      "SELECT processing_generation,processing_status,customer_availability,failure_stage,failure_code FROM message WHERE id='msg_agent_legacy_fail'",
+    ).first(),
+  ).toEqual({
+    processing_generation: 2,
+    processing_status: "succeeded",
+    customer_availability: "available",
+    failure_stage: null,
+    failure_code: null,
+  });
+});

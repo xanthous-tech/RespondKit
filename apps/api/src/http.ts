@@ -7,6 +7,7 @@ import {
   listCustomerMessages,
   listCustomerThreads,
   listCustomerThreadStatuses,
+  recoverCustomerMessage,
   toCustomerMessageV1,
   toCustomerThreadV1,
   type MessageRow,
@@ -658,7 +659,8 @@ export function createHttpApp() {
             "The client message ID already belongs to another immutable payload",
           );
         }
-        return context.json({ acceptance: messageAcceptance(existing) }, 200);
+        const recovered = await recoverCustomerMessage(db, existing, new Date());
+        return context.json({ acceptance: messageAcceptance(recovered) }, 200);
       }
       attachments = await claimAttachments(
         context.env,

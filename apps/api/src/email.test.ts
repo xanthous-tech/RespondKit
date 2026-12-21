@@ -232,6 +232,34 @@ it("routes customer reply emails directly into D1 once, preserves HTML/files, an
   expect(closed.setReject).toHaveBeenCalled();
 });
 
+it("rejects inbound reply emails from a visitor's old address after visitor email changes", async () => {
+  const { apiEnv, route, threadId } = await queued();
+  await env.DB.prepare("UPDATE visitor SET email = 'moved@example.test'").run();
+
+  const to = `reply+${route.token}@reply.example.com`;
+  const sourceId = "<old-sender@example.test>";
+  const raw = `From: ${route.recipient}\r\nTo: ${to}\r\nMessage-ID: ${sourceId}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nReply from stale address`;
+  const staleSenderMail: IncomingEmail = {
+    from: route.recipient,
+    to,
+    rawSize: new TextEncoder().encode(raw).byteLength,
+    raw: new Response(raw).body!,
+    headers: new Headers({ "message-id": sourceId }),
+    setReject: vi.fn(),
+  };
+
+  await receiveThreadEmail(staleSenderMail, apiEnv);
+
+  expect(staleSenderMail.setReject).toHaveBeenCalledWith("Unknown support reply address or sender");
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) AS n FROM message WHERE thread_id=? AND direction='customer_to_operator'",
+    )
+      .bind(threadId)
+      .first("n"),
+  ).toBe(0);
+});
+
 it("does nothing when email is disabled or the customer has no address", async () => {
   const { apiEnv, send, messageId } = await queued();
   await env.DB.prepare("DELETE FROM email_delivery").run();
@@ -334,7 +362,10 @@ it("includes file links in customer follow-ups and bounds previews safely", asyn
   expect(send.mock.calls[0]?.[0].html).toBeUndefined();
 
   expect(await emailPreview({ html: "<p>A &amp; B &#x1F600;</p>" })).toBe("A & B 😀");
-  expect((await emailPreview({ text: "x".repeat(9000) })).length).toBeLessThanOrEqual(6000);
+  const truncated = await emailPreview({ text: "x".repeat(9000) });
+  expect(truncated.length).toBeLessThanOrEqual(6000);
+  expect(truncated).toContain("[Email preview truncated.]");
+  expect(truncated).not.toContain("preserved");
   expect(customerEmailPreview(`reply to operator+${"a".repeat(32)}@example.com`)).toBe(
     "reply to [private operator reply address]",
   );

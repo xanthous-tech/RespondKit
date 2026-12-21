@@ -4,6 +4,7 @@ import {
   ListMessagesResponseV1Schema,
   ListThreadStatusesResponseV1Schema,
   SendMessageResponseV1Schema,
+  deriveCustomerMessageIdentity,
   type ClientMessageId,
   type SessionToken,
   type ThreadId,
@@ -428,5 +429,205 @@ describe("customer HTTP API", () => {
       .bind(TEST_TOPOLOGY.workspaceId, TEST_TOPOLOGY.inboxId)
       .first<{ count: number }>();
     expect(visitors?.count).toBe(2);
+  });
+
+  it("heals legacy failed and processing customer messages on replay for text-only and attachment payloads", async () => {
+    const customer = await createCustomerFixture();
+    const failedTextClientId = `cmsg_failed_text_${crypto.randomUUID()}` as ClientMessageId;
+    const failedTextIdentity = await deriveCustomerMessageIdentity({
+      workspaceId: TEST_TOPOLOGY.workspaceId,
+      threadId: customer.threadId,
+      clientMessageId: failedTextClientId,
+    });
+    const failedAttClientId = `cmsg_failed_att_${crypto.randomUUID()}` as ClientMessageId;
+    const failedAttIdentity = await deriveCustomerMessageIdentity({
+      workspaceId: TEST_TOPOLOGY.workspaceId,
+      threadId: customer.threadId,
+      clientMessageId: failedAttClientId,
+    });
+    const processingClientId = `cmsg_proc_${crypto.randomUUID()}` as ClientMessageId;
+    const processingIdentity = await deriveCustomerMessageIdentity({
+      workspaceId: TEST_TOPOLOGY.workspaceId,
+      threadId: customer.threadId,
+      clientMessageId: processingClientId,
+    });
+    const attId = `att_${"9".repeat(64)}`;
+    const storedAttachment = {
+      id: attId,
+      name: "log.txt",
+      contentType: "text/plain",
+      size: 12,
+      downloadUrl: "https://api.example.test/v1/files/tok",
+    };
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO message (
+          id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+          direction, original_text, customer_visible_text, operator_visible_text,
+          accepted_at, processing_generation, processing_status, customer_availability,
+          failure_stage, failure_code, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'customer_to_operator', 'Retry text', 'Retry text', NULL, 1000, 1, 'failed', 'available', 'discord_projection', 'discord_500', 1000, 1000)`,
+      ).bind(
+        failedTextIdentity.messageId,
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        failedTextClientId,
+        failedTextIdentity.workflowInstanceId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO customer_transcript_entry (
+          workspace_id, inbox_id, thread_id, message_id, processing_generation, event_kind, event_at
+        ) VALUES (?, ?, ?, ?, 1, 'failed', 1000)`,
+      ).bind(
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        failedTextIdentity.messageId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO message (
+          id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+          direction, attachments, original_text, customer_visible_text, operator_visible_text,
+          accepted_at, processing_generation, processing_status, customer_availability,
+          failure_stage, failure_code, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'customer_to_operator', ?, 'Retry file', 'Retry file', NULL, 1100, 1, 'failed', 'available', 'discord_projection', 'discord_500', 1100, 1100)`,
+      ).bind(
+        failedAttIdentity.messageId,
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        failedAttClientId,
+        failedAttIdentity.workflowInstanceId,
+        JSON.stringify([storedAttachment]),
+      ),
+      env.DB.prepare(
+        `INSERT INTO customer_transcript_entry (
+          workspace_id, inbox_id, thread_id, message_id, processing_generation, event_kind, event_at
+        ) VALUES (?, ?, ?, ?, 1, 'failed', 1100)`,
+      ).bind(
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        failedAttIdentity.messageId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO message (
+          id, workspace_id, inbox_id, thread_id, client_message_id, workflow_instance_id,
+          direction, original_text, customer_visible_text, operator_visible_text,
+          accepted_at, processing_generation, processing_status, customer_availability,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'customer_to_operator', 'Stuck processing', 'Stuck processing', NULL, 1200, 1, 'processing', 'available', 1200, 1200)`,
+      ).bind(
+        processingIdentity.messageId,
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        processingClientId,
+        processingIdentity.workflowInstanceId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO customer_transcript_entry (
+          workspace_id, inbox_id, thread_id, message_id, processing_generation, event_kind, event_at
+        ) VALUES (?, ?, ?, ?, 1, 'processing', 1200)`,
+      ).bind(
+        TEST_TOPOLOGY.workspaceId,
+        TEST_TOPOLOGY.inboxId,
+        customer.threadId,
+        processingIdentity.messageId,
+      ),
+    ]);
+
+    const initialPoll = await pollMessages(customer);
+    expect(initialPoll.messages.map((m) => [m.id, m.state])).toEqual([
+      [failedTextIdentity.messageId, "failed"],
+      [failedAttIdentity.messageId, "failed"],
+      [processingIdentity.messageId, "processing"],
+    ]);
+
+    const mismatchText = await sendCustomerMessage({
+      ...customer,
+      clientMessageId: failedTextClientId,
+      text: "Altered text",
+    });
+    expect(mismatchText.status).toBe(409);
+
+    const mismatchAttachment = await createHttpApp().request(
+      `/v1/threads/${customer.threadId}/messages`,
+      {
+        method: "POST",
+        headers: authorizationHeaders(customer.sessionToken),
+        body: JSON.stringify({
+          clientMessageId: failedAttClientId,
+          text: "Retry file",
+          attachmentIds: [`att_${"8".repeat(64)}`],
+        }),
+      },
+      createTestEnv(),
+    );
+    expect(mismatchAttachment.status).toBe(409);
+
+    const retryText = await sendCustomerMessage({
+      ...customer,
+      clientMessageId: failedTextClientId,
+      text: "Retry text",
+    });
+    expect(retryText.status).toBe(200);
+    expect(SendMessageResponseV1Schema.parse(await retryText.json()).acceptance).toMatchObject({
+      messageId: failedTextIdentity.messageId,
+      status: "available",
+      message: { state: "available", text: "Retry text" },
+    });
+
+    const retryAttachment = await createHttpApp().request(
+      `/v1/threads/${customer.threadId}/messages`,
+      {
+        method: "POST",
+        headers: authorizationHeaders(customer.sessionToken),
+        body: JSON.stringify({
+          clientMessageId: failedAttClientId,
+          text: "Retry file",
+          attachmentIds: [attId],
+        }),
+      },
+      createTestEnv(),
+    );
+    expect(retryAttachment.status).toBe(200);
+    expect(
+      SendMessageResponseV1Schema.parse(await retryAttachment.json()).acceptance,
+    ).toMatchObject({
+      messageId: failedAttIdentity.messageId,
+      status: "available",
+      message: {
+        state: "available",
+        text: "Retry file",
+        attachments: [storedAttachment],
+      },
+    });
+
+    const retryProcessing = await sendCustomerMessage({
+      ...customer,
+      clientMessageId: processingClientId,
+      text: "Stuck processing",
+    });
+    expect(retryProcessing.status).toBe(200);
+    expect(
+      SendMessageResponseV1Schema.parse(await retryProcessing.json()).acceptance,
+    ).toMatchObject({
+      messageId: processingIdentity.messageId,
+      status: "available",
+      message: { state: "available", text: "Stuck processing" },
+    });
+
+    const incrementalPoll = await pollMessages({
+      ...customer,
+      after: initialPoll.nextCursor,
+    });
+    expect(incrementalPoll.messages.map((m) => [m.id, m.state])).toEqual([
+      [failedTextIdentity.messageId, "available"],
+      [failedAttIdentity.messageId, "available"],
+      [processingIdentity.messageId, "available"],
+    ]);
   });
 });

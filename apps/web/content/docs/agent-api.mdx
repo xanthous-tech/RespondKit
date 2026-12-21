@@ -65,7 +65,7 @@ curl "$RESPONDKIT_API/v1/agent/threads/$THREAD_ID/replies" \
 
 `text` is 1 to 6000 nonblank characters. `idempotencyKey` is 1 to 128 characters and unique within the inbox. Reuse the exact key, thread, and text after a timeout or network error so a retry delivers one message. Reusing a key for a different payload or thread returns `409`. Closed threads return `409`.
 
-A `202` response includes `messageId`, `status: "available"`, `acceptance` (`"created"` or `"existing"`), `workflowStatus: null`, `processingStatus: "succeeded"`, and `failureCode: null`. Repeating the exact request returns the existing message without creating another row.
+A `202` response includes `messageId`, `status`, `acceptance` (`"created"` or `"existing"`), `workflowStatus: null`, `processingStatus`, and `failureCode`. Created and recovered replies return `status: "available"`, `processingStatus: "succeeded"`, and `failureCode: null`; any other existing legacy row reflects its stored status. Repeating the exact request returns the existing message without creating another row.
 
 Backend translation has been removed. Omit `translate` or pass `"off"` and post translated text directly in `text`. Passing any other value for `translate` returns `400`.
 
