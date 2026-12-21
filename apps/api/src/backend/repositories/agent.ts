@@ -24,6 +24,17 @@ export interface PublishAgentReplyInput {
   readonly email: EmailConfiguration | null;
 }
 
+const storedReplyIsThisReply = `EXISTS (
+  SELECT 1 FROM agent_reply s
+  WHERE s.message_id=?1 AND s.workspace_id=?2 AND s.inbox_id=?3 AND s.thread_id=?4
+    AND (s.request_json=?7 OR iif(
+      json_valid(s.request_json),
+      json_extract(s.request_json,'$.text')=?5
+        AND coalesce(json_extract(s.request_json,'$.translate'),'off')='off',
+      0
+    ))
+)`;
+
 export class AgentRepo extends Context.Service<AgentRepo>()("respondkit/AgentRepo", {
   make: Effect.gen(function* () {
     const db = yield* Db;
@@ -55,6 +66,7 @@ export class AgentRepo extends Context.Service<AgentRepo>()("respondkit/AgentRep
       input: PublishAgentReplyInput,
     ) {
       const scope = [input.messageId, input.workspaceId, input.inboxId, input.threadId];
+      const reply = [...scope, input.text, input.nowMs, input.canonicalRequest];
       const [insertedReply] = yield* db.rawBatch("agent.publishAgentReply", [
         {
           sql: `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
@@ -84,16 +96,17 @@ export class AgentRepo extends Context.Service<AgentRepo>()("respondkit/AgentRep
            )
            SELECT
              r.message_id,r.workspace_id,r.inbox_id,r.thread_id,NULL,r.message_id,
-             'operator_to_customer','[]','agent',?5,
-             ?6,NULL,'off','off',
-             ?6,NULL,?6,
-             ?7,1,'succeeded','available',
-             'not_applicable','not_applicable',?7,?7
+             'operator_to_customer','[]','agent',?8,
+             ?5,NULL,'off','off',
+             ?5,NULL,?5,
+             ?6,1,'succeeded','available',
+             'not_applicable','not_applicable',?6,?6
            FROM agent_reply r
            JOIN thread t ON t.id=r.thread_id AND t.workspace_id=r.workspace_id AND t.inbox_id=r.inbox_id
            WHERE r.message_id=?1 AND r.workspace_id=?2 AND r.inbox_id=?3 AND r.thread_id=?4 AND t.status='open'
+             AND ${storedReplyIsThisReply}
            ON CONFLICT DO NOTHING`,
-          params: [...scope, input.authorName, input.text, input.nowMs],
+          params: [...reply, input.authorName],
         },
         {
           sql: `UPDATE message
@@ -105,12 +118,12 @@ export class AgentRepo extends Context.Service<AgentRepo>()("respondkit/AgentRep
              customer_availability = 'available',
              failure_stage = NULL,
              failure_code = NULL,
-             updated_at = ?5
+             updated_at = ?6
            WHERE id=?1 AND workspace_id=?2 AND inbox_id=?3 AND thread_id=?4
-             AND original_text=?6
+             AND ${storedReplyIsThisReply}
              AND customer_availability <> 'available'
              AND EXISTS (SELECT 1 FROM thread t WHERE t.id=?4 AND t.status='open')`,
-          params: [...scope, input.nowMs, input.text],
+          params: reply,
         },
         {
           sql: `INSERT INTO customer_transcript_entry(

@@ -247,7 +247,11 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
       name: string;
     }>()
   ).results.map((r) => r.name);
-  expect(remainingTriggers).toEqual(["cancel_read_emails", "track_available_message"]);
+  expect(remainingTriggers).toEqual([
+    "cancel_read_emails",
+    "track_available_reply",
+    "track_customer_message",
+  ]);
 
   const attachmentIndexes = (
     await env.DB.prepare("PRAGMA index_list(attachment)").all<{ name: string }>()

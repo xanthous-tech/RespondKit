@@ -197,7 +197,8 @@ describe("Effect HTTP and background boundary", () => {
     const driver = new Error(
       `D1_ERROR: UNIQUE constraint failed: visitor.email ${privateSecret}: SQLITE_CONSTRAINT`,
     );
-    const cause = new Error(`Failed query: insert into visitor params: ${privateSecret}`, {
+    const customerText = `${privateSecret} code (482910) E_CUSTOMER_REF D1_NOTE\n    at MyStreet (home)`;
+    const cause = new Error(`Failed query: insert into visitor params: ${customerText}`, {
       cause: driver,
     });
     await runHttpWithLayer(
@@ -220,7 +221,39 @@ describe("Effect HTTP and background boundary", () => {
     expect(storage?.cause).toEqual(["Error", "Error D1_ERROR SQLITE_CONSTRAINT"]);
     expect(defect?.cause).toEqual(["TypeError"]);
     expect(defect?.frames?.length).toBeGreaterThan(0);
-    expect(JSON.stringify(log.mock.calls)).not.toContain(privateSecret);
+    await runHttpWithLayer(
+      { route: "/v1/threads" },
+      () => Effect.promise(() => Promise.reject(new TypeError(customerText))),
+      () => Layer.empty,
+    );
+    await runHttpWithLayer(
+      { route: "/v1/threads" },
+      () =>
+        Effect.fail(
+          new EmailError({
+            operation: "email.send",
+            cause: Object.assign(new Error(customerText), { code: "E_SENDER_NOT_VERIFIED" }),
+          }),
+        ),
+      () => Layer.empty,
+    );
+    await runHttpWithLayer(
+      { route: "/v1/threads" },
+      () =>
+        Effect.fail(
+          new AttachmentError({
+            operation: "r2.put",
+            cause: new Error("put: We encountered an internal error. Please try again. (10001)"),
+          }),
+        ),
+      () => Layer.empty,
+    );
+    const lines = log.mock.calls.map(([line]) => String(line));
+    expect(lines[3]).toContain("E_SENDER_NOT_VERIFIED");
+    expect(lines[4]).toContain("10001");
+    for (const leaked of [privateSecret, "482910", "E_CUSTOMER_REF", "D1_NOTE", "MyStreet"]) {
+      expect(lines.join("\n")).not.toContain(leaked);
+    }
   });
 
   it("handles layer acquisition failures before the operation executes", async () => {

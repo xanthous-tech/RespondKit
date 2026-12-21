@@ -8,7 +8,10 @@ export interface FailureContext {
 
 const safeRoute = /^\/[a-zA-Z0-9/_:*-]{0,120}$/;
 const safeOperation = /^[a-zA-Z0-9._-]{1,64}$/;
-const providerCode = /\b(?:D1|SQLITE|R2|E)_[A-Z0-9_]{1,60}\b|\(\d{4,6}\)/g;
+const structuredCode = /^(?:D1|SQLITE|R2|E)_[A-Z0-9_]{1,60}$/;
+const d1Message =
+  /^(D1_[A-Z_]{1,40}): [^]*?(?:\b(SQLITE_[A-Z_]{1,40}))?(?: \(extended: [A-Z_]+\))?$/;
+const r2Message = /^[a-zA-Z]{1,40}: [^\n]* \((\d{4,6})\)$/;
 const errorName = /^[A-Za-z]{1,40}$/;
 const stackFrame = /^\s*at (?:async )?([\w$.<>[\] ]{1,80}?)(?: \(|$)/;
 
@@ -22,12 +25,19 @@ function errorChain(cause: unknown): readonly Error[] {
   return chain;
 }
 
-function describeCause(cause: unknown): readonly string[] {
-  return errorChain(cause).map((error) => {
-    const code = "code" in error ? String(error.code) : "";
-    const codes = `${error.message} ${code}`.match(providerCode) ?? [];
+function providerCodes(tag: Failure["_tag"], error: Error): readonly string[] {
+  const code = "code" in error ? String(error.code) : "";
+  const pattern = tag === "AttachmentError" ? r2Message : d1Message;
+  const [, ...fromMessage] = pattern.exec(error.message) ?? [];
+  return [structuredCode.test(code) ? code : undefined, ...fromMessage].filter(
+    (found) => found !== undefined,
+  );
+}
+
+function describeCause(failure: Failure): readonly string[] {
+  return errorChain("cause" in failure ? failure.cause : undefined).map((error) => {
     const name = errorName.test(error.name) ? error.name : "Error";
-    return [name, ...new Set(codes)].join(" ");
+    return [name, ...new Set(providerCodes(failure._tag, error))].join(" ");
   });
 }
 
@@ -35,7 +45,11 @@ function defectFrames(failure: Failure): readonly string[] | undefined {
   if (failure._tag !== "Defect" || !(failure.cause instanceof Error)) {
     return undefined;
   }
-  const lines = (failure.cause.stack ?? "").split("\n");
+  const { message, stack = "" } = failure.cause;
+  if (!stack.includes(message)) {
+    return [];
+  }
+  const lines = stack.slice(stack.indexOf(message) + message.length).split("\n");
   return lines.flatMap((line) => stackFrame.exec(line)?.[1] ?? []).slice(0, 5);
 }
 
@@ -51,7 +65,7 @@ export function logFailure(failure: Failure, context: FailureContext): void {
       surface: context.surface,
       route: safeRoute.test(route) ? route : null,
       operation: safeOperation.test(operation) ? operation : null,
-      cause: "cause" in failure ? describeCause(failure.cause) : [],
+      cause: describeCause(failure),
       frames: defectFrames(failure),
     }),
   );

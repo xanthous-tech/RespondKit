@@ -191,3 +191,83 @@ it("retries an upload claim after the message insert failed", async () => {
   await env.DB.prepare("DROP TRIGGER message_down").run();
   expect((await send()).status).toBe(201);
 });
+
+it("counts a customer message the previous Worker saved but never finished", async () => {
+  const { threadId } = await createCustomerFixture();
+  const at = Date.now() + 60_000;
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO message(id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,direction,
+        original_text,customer_visible_text,processing_status,customer_availability,accepted_at)
+       VALUES ('old_customer',?,?,?,'old_client','old_workflow','customer_to_operator','Hi','Hi','processing','available',?)`,
+    ).bind(workspaceId, inboxId, threadId, at),
+    env.DB.prepare(
+      `INSERT INTO customer_transcript_entry(workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at)
+       VALUES (?,?,?,'old_customer',1,'processing',?)`,
+    ).bind(workspaceId, inboxId, threadId, at),
+  ]);
+  expect(
+    await env.DB.prepare(
+      "SELECT last_customer_at,last_activity_at,latest_reply_cursor FROM thread WHERE id=?",
+    )
+      .bind(threadId)
+      .first(),
+  ).toEqual({ last_customer_at: at, last_activity_at: at, latest_reply_cursor: 0 });
+});
+
+it.each([
+  { stored: { text: "Original", translate: "my" }, message: false, sent: "Other wording" },
+  { stored: { text: "Original", translate: "off" }, message: false, sent: "Other wording" },
+  { stored: { text: "Original", translate: "my" }, message: false, sent: "Original" },
+  { stored: { text: "Original", translate: "my" }, message: true, sent: "Original" },
+])(
+  "never publishes over a reply the previous Worker accepts mid-request: $stored.translate, message $message, sends $sent",
+  async ({ stored, message, sent }) => {
+    const { threadId } = await createCustomerFixture();
+    const messageId = `msg_agent_${await sha256Hex(JSON.stringify(["reply/v2", inboxId, "raced"]))}`;
+    const oldWorkerAccepts = async () => {
+      await env.DB.prepare(
+        `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+         VALUES (?,?,?,?,'raced',?,'{}',1)`,
+      )
+        .bind(messageId, workspaceId, inboxId, threadId, JSON.stringify({ threadId, ...stored }))
+        .run();
+      if (message) {
+        await env.DB.prepare(
+          `INSERT INTO message(id,workspace_id,inbox_id,thread_id,workflow_instance_id,direction,author_kind,
+            original_text,reply_translation,reply_translation_request,processing_status,customer_availability,accepted_at)
+           VALUES (?1,?2,?3,?4,?1,'operator_to_customer','agent',?5,?6,?6,'processing','pending',1)`,
+        )
+          .bind(messageId, workspaceId, inboxId, threadId, stored.text, stored.translate)
+          .run();
+      }
+    };
+    let accepted = false;
+    const DB = {
+      prepare: (sql: string) => env.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (!accepted) {
+          accepted = true;
+          await oldWorkerAccepts();
+        }
+        return env.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+
+    const response = await createHttpApp().request(
+      `/v1/agent/threads/${threadId}/replies`,
+      replyRequest(sent, "raced"),
+      await agentEnv(DB),
+    );
+    expect(accepted).toBe(true);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: { message: "Idempotency key belongs to another immutable reply" },
+    });
+    expect(
+      await env.DB.prepare(
+        "SELECT count(*) AS n FROM message WHERE customer_availability='available'",
+      ).first("n"),
+    ).toBe(0);
+  },
+);

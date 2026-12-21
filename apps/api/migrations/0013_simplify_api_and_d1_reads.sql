@@ -216,30 +216,33 @@ SET
     coalesce(last_agent_at, 0)
   );
 
--- Keeps the thread columns above correct no matter which Worker version writes the message.
+-- These keep the thread columns above correct no matter which Worker version writes the message.
 -- That covers the gap between migrating and deploying, and a rollback.
-CREATE TRIGGER track_available_message AFTER INSERT ON customer_transcript_entry
+-- The previous Worker may never mark a customer message 'available', so customers count on arrival.
+CREATE TRIGGER track_customer_message AFTER INSERT ON message
+WHEN NEW.direction = 'customer_to_operator'
+BEGIN
+  UPDATE thread
+  SET
+    last_customer_at = max(coalesce(last_customer_at, 0), NEW.accepted_at),
+    last_activity_at = max(last_activity_at, NEW.accepted_at),
+    updated_at = max(updated_at, NEW.accepted_at)
+  WHERE id = NEW.thread_id;
+END;
+
+CREATE TRIGGER track_available_reply AFTER INSERT ON customer_transcript_entry
 WHEN NEW.event_kind = 'available'
 BEGIN
   UPDATE thread
   SET
-    latest_reply_cursor = iif(
-      m.direction = 'operator_to_customer',
-      max(thread.latest_reply_cursor, NEW.row_id),
-      thread.latest_reply_cursor
-    ),
-    last_customer_at = iif(
-      m.direction = 'customer_to_operator',
-      max(coalesce(thread.last_customer_at, 0), m.accepted_at),
-      thread.last_customer_at
-    ),
+    latest_reply_cursor = max(thread.latest_reply_cursor, NEW.row_id),
     last_operator_at = iif(
-      m.direction = 'operator_to_customer' AND m.author_kind IS NOT 'agent',
+      m.author_kind IS NOT 'agent',
       max(coalesce(thread.last_operator_at, 0), m.accepted_at),
       thread.last_operator_at
     ),
     last_agent_at = iif(
-      m.direction = 'operator_to_customer' AND m.author_kind IS 'agent',
+      m.author_kind IS 'agent',
       max(coalesce(thread.last_agent_at, 0), m.accepted_at),
       thread.last_agent_at
     ),
@@ -247,6 +250,7 @@ BEGIN
     updated_at = max(thread.updated_at, NEW.event_at)
   FROM message m
   WHERE m.id = NEW.message_id
+    AND m.direction = 'operator_to_customer'
     AND thread.id = NEW.thread_id;
 END;
 

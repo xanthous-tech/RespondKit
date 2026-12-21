@@ -228,10 +228,14 @@ export const postAgentReply = Effect.fn("postAgentReply")(function* (input: {
 
   const payload = { threadId: input.threadId, text: request.text, translate: "off" };
   const agentRepo = yield* AgentRepo;
-  const stored = yield* agentRepo.findAgentReply(auth.inbox.inboxId, request.idempotencyKey);
-  if (stored !== null && !sameAgentReplyRequest(stored.request_json, payload)) {
-    return yield* new Conflict({ message: "Idempotency key belongs to another immutable reply" });
-  }
+  const findStoredReply = Effect.gen(function* () {
+    const row = yield* agentRepo.findAgentReply(auth.inbox.inboxId, request.idempotencyKey);
+    if (row !== null && !sameAgentReplyRequest(row.request_json, payload)) {
+      return yield* new Conflict({ message: "Idempotency key belongs to another immutable reply" });
+    }
+    return row;
+  });
+  const stored = yield* findStoredReply;
   const messageId =
     stored?.message_id ??
     (yield* Effect.promise(() =>
@@ -254,13 +258,10 @@ export const postAgentReply = Effect.fn("postAgentReply")(function* (input: {
     email: yield* workspaces.findInboxEmailConfig(auth.inbox.inboxId),
   });
 
-  const message = yield* conversations.findMessageById(messageId);
-  if (
-    message !== null &&
-    (message.threadId !== thread.id || message.originalText !== request.text)
-  ) {
-    return yield* new Conflict({ message: "Idempotency key belongs to another immutable reply" });
+  if (!created && stored === null) {
+    yield* findStoredReply;
   }
+  const message = yield* conversations.findMessageById(messageId);
   if (message?.customerAvailability !== "available") {
     return yield* new Conflict({ message: "Thread is closed" });
   }
