@@ -8,11 +8,11 @@ import type {
   WorkspaceId,
 } from "@respondkit/protocol";
 import { DatabaseSync } from "node:sqlite";
-import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { d1Codecs, type DrizzleD1Database } from "drizzle-orm/d1";
 import {
   drizzle,
-  type AsyncBatchRemoteCallback,
-  type RemoteCallback,
+  type SqliteProxyBatchItem,
+  type SqliteProxyExecutors,
 } from "drizzle-orm/sqlite-proxy";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
@@ -97,33 +97,44 @@ function createTestDatabase(): DrizzleD1Database {
       values ('thread_1', 'workspace_1', 'inbox_1', 0, 0);
   `);
 
-  const execute = (query: Parameters<AsyncBatchRemoteCallback>[0][number]): { rows: unknown[] } => {
-    const statement = database.prepare(query.sql);
-    statement.setReturnArrays(true);
+  const prepare = (sql: string, rowMode?: "array" | "object") => {
+    const statement = database.prepare(sql);
+    statement.setReturnArrays(rowMode !== "object");
+    return statement;
+  };
+
+  const toParams = (params: unknown[]) =>
+    params as (null | number | bigint | string | Uint8Array)[];
+
+  const execute = (query: SqliteProxyBatchItem) => {
     if (query.method === "run") {
-      statement.run(...query.params);
-      return { rows: [] };
+      return database.prepare(query.sql).run(...toParams(query.params));
     }
+    const statement = prepare(query.sql, query.rowMode);
     if (query.method === "get") {
-      return { rows: (statement.get(...query.params) as unknown[] | undefined) ?? [] };
+      return statement.get(...toParams(query.params));
     }
-    return { rows: statement.all(...query.params) as unknown as unknown[][] };
+    return statement.all(...toParams(query.params));
   };
 
-  const callback: RemoteCallback = async (sql, params, method) => execute({ sql, params, method });
-  const batchCallback: AsyncBatchRemoteCallback = async (batch) => {
-    database.exec("begin");
-    try {
-      const results = batch.map(execute);
-      database.exec("commit");
-      return results;
-    } catch (error) {
-      database.exec("rollback");
-      throw error;
-    }
+  const executors: SqliteProxyExecutors = {
+    get: async (sql, params, rowMode) => prepare(sql, rowMode).get(...toParams(params)) as never,
+    all: async (sql, params, rowMode) => prepare(sql, rowMode).all(...toParams(params)) as never,
+    run: async (sql, params) => database.prepare(sql).run(...toParams(params)),
+    batch: async (batch) => {
+      database.exec("begin");
+      try {
+        const results = batch.map(execute);
+        database.exec("commit");
+        return results;
+      } catch (error) {
+        database.exec("rollback");
+        throw error;
+      }
+    },
   };
 
-  return drizzle(callback, batchCallback) as unknown as DrizzleD1Database;
+  return drizzle(executors, { codecs: d1Codecs }) as unknown as DrizzleD1Database;
 }
 
 function customerIngress(messageNumber: number, acceptedAt: Date) {

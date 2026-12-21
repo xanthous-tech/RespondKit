@@ -538,10 +538,7 @@ function prepareTranslationInsert(db: DrizzleD1Database, input: StoreTranslation
 
 function canonicalTranslationValue(
   input: StoreTranslationInput,
-  column:
-    | typeof messageTranslations.translatedText
-    | typeof messageTranslations.sourceLanguage
-    | typeof messageTranslations.targetLanguage,
+  column: typeof messageTranslations.translatedText,
 ) {
   return sql<string>`(
     select ${column}

@@ -32,9 +32,13 @@
   },
   "devDependencies": {
     "@arethetypeswrong/core": "catalog:",
+    "@barney-media/crap-typescript": "catalog:",
+    "@effect/tsgo": "catalog:",
     "@respondkit/paraglide-android": "workspace:*",
     "@respondkit/paraglide-ios": "workspace:*",
     "@respondkit/paraglide-resources": "workspace:*",
+    "@vitest/coverage-v8": "catalog:",
+    "oxlint": "catalog:",
     "publint": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",

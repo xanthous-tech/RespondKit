@@ -230,14 +230,12 @@ function parseOptions(
         `Duplicate Discord command option: ${name}`,
       );
     }
-    if (
-      !(
-        (rawOption.type === 3 && typeof rawOption.value === "string") ||
-        (rawOption.type === 4 &&
-          typeof rawOption.value === "number" &&
-          Number.isSafeInteger(rawOption.value))
-      )
-    ) {
+    if (!(
+      (rawOption.type === 3 && typeof rawOption.value === "string") ||
+      (rawOption.type === 4 &&
+        typeof rawOption.value === "number" &&
+        Number.isSafeInteger(rawOption.value))
+    )) {
       throw new DiscordInteractionParseError(
         "invalid_payload",
         `Discord command option ${name} must be a string or integer option`,
