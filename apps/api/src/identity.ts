@@ -1,15 +1,11 @@
 import {
   ClientSessionIdSchema,
-  MessageIdSchema,
   ThreadIdSchema,
   VisitorIdSchema,
-  WorkflowInstanceIdSchema,
   type ClientThreadId,
   type InboxId,
-  type MessageId,
   type ThreadId,
   type VisitorId,
-  type WorkflowInstanceId,
   type WorkspaceId,
 } from "@respondkit/protocol";
 
@@ -22,7 +18,9 @@ function runtimeCrypto(): Crypto {
 
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
@@ -61,48 +59,6 @@ export async function deriveThreadId(input: {
   );
 }
 
-export interface OperatorMessageIdentity {
-  readonly messageId: MessageId;
-  readonly workflowInstanceId: WorkflowInstanceId;
-}
-
-export async function deriveOperatorMessageIdentity(input: {
-  readonly applicationId: string;
-  readonly interactionId: string;
-}): Promise<OperatorMessageIdentity> {
-  const parts = [input.applicationId, input.interactionId] as const;
-  const [message, workflow] = await Promise.all([
-    digest("respondkit/operator-message/v1", parts),
-    digest("respondkit/operator-workflow/v1", parts),
-  ]);
-  return {
-    messageId: MessageIdSchema.parse(`msg_${message}`),
-    workflowInstanceId: WorkflowInstanceIdSchema.parse(`operator_${workflow}`),
-  };
-}
-
 export function createClientSessionId() {
   return ClientSessionIdSchema.parse(`session_${runtimeCrypto().randomUUID().replaceAll("-", "")}`);
-}
-
-export function discordInteractionAcceptedAt(interactionId: string): Date {
-  if (!/^\d{1,32}$/.test(interactionId)) {
-    throw new TypeError("Discord interaction ID must be a snowflake");
-  }
-  const discordEpoch = 1_420_070_400_000n;
-  const timestamp = (BigInt(interactionId) >> 22n) + discordEpoch;
-  const milliseconds = Number(timestamp);
-  if (!Number.isSafeInteger(milliseconds)) {
-    throw new RangeError("Discord interaction timestamp is outside the supported range");
-  }
-  return new Date(milliseconds);
-}
-
-export function translationRecordId(
-  messageId: MessageId,
-  targetLanguage: string,
-  promptVersion: string,
-) {
-  const suffix = `${promptVersion}_${targetLanguage}`.toLowerCase().replaceAll(/[^a-z0-9]/g, "_");
-  return `translation_${messageId}_${suffix}`;
 }

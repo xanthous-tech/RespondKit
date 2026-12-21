@@ -1,14 +1,14 @@
+import { acknowledgeCustomerRead } from "@respondkit/conversations";
 import { env } from "cloudflare:test";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
-import { acceptReplyIngress } from "@respondkit/discord";
-import { acknowledgeCustomerRead, publishUntranslatedReply } from "@respondkit/conversations";
 import {
   createCustomerFixture,
   createTestEnv,
   seedTopology,
-  seedReadyDiscordThread,
+  TEST_ORIGIN,
   TEST_TOPOLOGY,
 } from "../test/fixtures";
+import { agentTokenHash } from "./agent-api";
 import { createDatabase } from "./db";
 import {
   deliverPendingEmails,
@@ -16,60 +16,87 @@ import {
   receiveThreadEmail,
   type IncomingEmail,
 } from "./email";
+import { customerEmailPreview, emailPreview, emailSource } from "./email-content";
+import { createHttpApp } from "./http";
 
 beforeEach(() => seedTopology());
+
+const agentToken = "test-only-email-agent-token";
 const config = JSON.stringify({
   from: "support@example.com",
   replyDomain: "reply.example.com",
   name: "Example",
 });
-async function queued() {
+
+async function queued(emailConfig = config) {
   await env.DB.prepare("UPDATE inbox SET email_config=? WHERE id=?")
-    .bind(config, TEST_TOPOLOGY.inboxId)
+    .bind(emailConfig, TEST_TOPOLOGY.inboxId)
     .run();
-  const { threadId } = await createCustomerFixture();
-  await seedReadyDiscordThread(threadId);
-  const scope = {
-    workspaceId: TEST_TOPOLOGY.workspaceId,
-    inboxId: TEST_TOPOLOGY.inboxId,
-    threadId,
-    messageId: "msg_email_test",
-  };
-  await acceptReplyIngress(createDatabase(env.DB), {
-    ...scope,
-    integrationId: TEST_TOPOLOGY.integrationId,
-    interactionId: "123456789",
-    workflowInstanceId: "operator_email_test",
-    applicationId: TEST_TOPOLOGY.applicationId,
-    guildId: TEST_TOPOLOGY.guildId,
-    discordThreadId: TEST_TOPOLOGY.discordThreadId,
-    operatorUserId: TEST_TOPOLOGY.operatorId,
-    operatorRoleIds: [TEST_TOPOLOGY.operatorRoleId],
-    acceptedAt: new Date(),
-    originalEnglishText: "Your export is ready.",
-    replyTranslation: "off",
-  });
-  await publishUntranslatedReply(createDatabase(env.DB), {
-    ...scope,
-    generation: 1,
-    transitionedAt: new Date(),
-  });
+  const customer = await createCustomerFixture();
   const send = vi.fn().mockResolvedValue({ messageId: "provider-123" });
-  const apiEnv = createTestEnv({
-    EMAIL: { send },
-    ATTACHMENTS: (env as unknown as { ATTACHMENTS: R2Bucket }).ATTACHMENTS,
-    PUBLIC_API_URL: "https://api.example.test",
-  });
-  await enqueueReplyEmail(apiEnv, scope.messageId);
-  await enqueueReplyEmail(apiEnv, scope.messageId);
+  const apiEnv = {
+    ...createTestEnv({
+      EMAIL: { send },
+      ATTACHMENTS: (env as unknown as { ATTACHMENTS: R2Bucket }).ATTACHMENTS,
+      PUBLIC_API_URL: "https://api.example.test",
+    }),
+    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await agentTokenHash(agentToken),
+    [`AGENT_NAME_${TEST_TOPOLOGY.inboxId}`]: "Helper",
+  };
+  const replyResponse = await createHttpApp().request(
+    `/v1/agent/threads/${customer.threadId}/replies`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        text: "Your export is ready.",
+        idempotencyKey: "email-reply-1",
+      }),
+    },
+    apiEnv,
+  );
+  expect(replyResponse.status).toBe(202);
+  const { messageId } = await replyResponse.json<{ messageId: string }>();
+  await enqueueReplyEmail(apiEnv, messageId);
   const route = await env.DB.prepare("SELECT * FROM thread_email_route").first<{
     token: string;
     recipient: string;
   }>();
-  return { apiEnv, send, route: route!, threadId };
+  return {
+    apiEnv,
+    send,
+    route: route!,
+    threadId: customer.threadId,
+    sessionToken: customer.sessionToken,
+    messageId,
+  };
 }
-it("queues once, sends customer-visible text once, and records provider acceptance", async () => {
-  const { apiEnv, send } = await queued();
+
+async function makeDue() {
+  await env.DB.prepare("UPDATE email_delivery SET due_at=?")
+    .bind(Date.now() - 1)
+    .run();
+}
+
+const htmlBody =
+  '<html><body><p>Here is the <a href="https://drive.google.com/example?a=1&amp;b=2">document</a>.</p><script>alert(1)</script></body></html>';
+const multipart = `Content-Type: multipart/mixed; boundary="parts"\r\n\r\n--parts\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${htmlBody}\r\n--parts\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="report.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAECAwQ=\r\n--parts--`;
+
+it("queues once, sends customer-visible text once, and tolerates legacy operator email_config", async () => {
+  const legacyConfig = JSON.stringify({
+    from: "support@example.com",
+    replyDomain: "reply.example.com",
+    name: "Example",
+    unreadDelaySeconds: 600,
+    operator: {
+      forwardTo: "owner@example.net",
+      allowedReplyFrom: ["owner@example.net"],
+    },
+  });
+  const { apiEnv, send } = await queued(legacyConfig);
   await makeDue();
   await deliverPendingEmails(apiEnv);
   await deliverPendingEmails(apiEnv);
@@ -82,6 +109,7 @@ it("queues once, sends customer-visible text once, and records provider acceptan
     provider_id: "provider-123",
   });
 });
+
 it("holds ambiguous delivery instead of sending duplicates", async () => {
   const { apiEnv, send } = await queued();
   vi.mocked(send).mockRejectedValue(new Error("connection lost"));
@@ -93,65 +121,142 @@ it("holds ambiguous delivery instead of sending duplicates", async () => {
     status: "unknown",
   });
 });
-it("routes replies to the same thread with stable ingress and rejects other senders", async () => {
-  const { apiEnv, route, threadId } = await queued();
-  const createBatch = vi.fn().mockResolvedValue([{}]);
-  const binding = { createBatch } as unknown as typeof apiEnv.MESSAGE_WORKFLOW;
-  const raw = `From: ${route.recipient}\r\nTo: reply+${route.token}@reply.example.com\r\nMessage-ID: <one@example.test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThank you!`;
-  function incoming(from = route.recipient): IncomingEmail {
+
+it("routes customer reply emails directly into D1 once, preserves HTML/files, and rejects operator+ and invalid senders", async () => {
+  const { apiEnv, route, threadId, sessionToken } = await queued();
+  function incoming(
+    options: {
+      from?: string;
+      headerFrom?: string;
+      to?: string;
+      sourceId?: string;
+      content?: string;
+    } = {},
+  ): IncomingEmail {
+    const from = options.from ?? route.recipient;
+    const to = options.to ?? `reply+${route.token}@reply.example.com`;
+    const sourceId = options.sourceId ?? "<one@example.test>";
+    const content = options.content ?? "Content-Type: text/plain; charset=utf-8\r\n\r\nThank you!";
+    const raw = `From: ${options.headerFrom ?? from}\r\nTo: ${to}\r\nMessage-ID: ${sourceId}\r\nMIME-Version: 1.0\r\n${content}`;
     return {
       from,
-      to: `reply+${route.token}@reply.example.com`,
-      rawSize: raw.length,
+      to,
+      rawSize: new TextEncoder().encode(raw).byteLength,
       raw: new Response(raw).body!,
-      headers: new Headers({ "message-id": "<one@example.test>" }),
+      headers: new Headers({ "message-id": sourceId }),
       setReject: vi.fn(),
     };
   }
-  await receiveThreadEmail(incoming(), { ...apiEnv, MESSAGE_WORKFLOW: binding });
-  await receiveThreadEmail(incoming(), { ...apiEnv, MESSAGE_WORKFLOW: binding });
-  expect(createBatch.mock.calls[0]).toEqual(createBatch.mock.calls[1]);
-  expect(createBatch.mock.calls[0]?.[0][0].params).toMatchObject({
-    threadId,
-    originalText: "Thank you!",
-  });
-  const attacker = incoming("other@example.test");
+
+  const firstMail = incoming({ content: multipart });
+  await Promise.all([
+    receiveThreadEmail(firstMail, apiEnv),
+    receiveThreadEmail(incoming({ content: multipart }), apiEnv),
+  ]);
+  expect(firstMail.setReject).not.toHaveBeenCalled();
+
+  await receiveThreadEmail(
+    incoming({ content: "Content-Type: text/plain\r\n\r\nMutated" }),
+    apiEnv,
+  );
+
+  const messages = await env.DB.prepare(
+    "SELECT id, original_text, customer_visible_text, processing_status, customer_availability, attachments FROM message WHERE thread_id=? AND direction='customer_to_operator'",
+  )
+    .bind(threadId)
+    .all<{
+      id: string;
+      original_text: string;
+      customer_visible_text: string;
+      processing_status: string;
+      customer_availability: string;
+      attachments: string;
+    }>();
+  expect(messages.results).toHaveLength(1);
+  const storedMessage = messages.results[0]!;
+  expect(storedMessage.original_text).toContain("Here is the document.");
+  expect(storedMessage.original_text).not.toContain("alert");
+  expect(storedMessage.processing_status).toBe("succeeded");
+  expect(storedMessage.customer_availability).toBe("available");
+  expect(JSON.parse(storedMessage.attachments)).toHaveLength(1);
+
+  expect(await env.DB.prepare("SELECT count(*) AS n FROM email_ingress").first("n")).toBe(0);
+  expect(
+    await env.DB.prepare("SELECT last_customer_at FROM thread WHERE id=?")
+      .bind(threadId)
+      .first("last_customer_at"),
+  ).not.toBeNull();
+
+  const source = (await emailSource(apiEnv, storedMessage.id))!;
+  const app = createHttpApp();
+  const htmlDownload = await app.request(
+    `/v1/email-files/${source.download_token}/original.html`,
+    {},
+    apiEnv,
+  );
+  expect(htmlDownload.status).toBe(200);
+  expect(htmlDownload.headers.get("content-disposition")).toContain("attachment");
+  expect(htmlDownload.headers.get("content-security-policy")).toContain("sandbox");
+  expect(await htmlDownload.text()).toBe(`${htmlBody}\n`);
+
+  const transcript = await app.request(
+    `/v1/threads/${threadId}/messages`,
+    { headers: { origin: TEST_ORIGIN, authorization: `Bearer ${sessionToken}` } },
+    apiEnv,
+  );
+  expect(await transcript.text()).toContain("Here is the document.");
+
+  const operatorAddress = incoming({ to: `operator+${route.token}@reply.example.com` });
+  await receiveThreadEmail(operatorAddress, apiEnv);
+  expect(operatorAddress.setReject).toHaveBeenCalledWith("Unknown support reply address");
+
+  const attacker = incoming({ from: "other@example.test", sourceId: "<two@example.test>" });
   await receiveThreadEmail(attacker, apiEnv);
   expect(attacker.setReject).toHaveBeenCalled();
-  const robot = incoming();
+
+  const headerMismatch = incoming({
+    headerFrom: "spoofed@example.test",
+    sourceId: "<three@example.test>",
+  });
+  await receiveThreadEmail(headerMismatch, apiEnv);
+  expect(headerMismatch.setReject).toHaveBeenCalled();
+
+  const robot = incoming({ sourceId: "<four@example.test>" });
   robot.headers.set("auto-submitted", "auto-replied");
   await receiveThreadEmail(robot, apiEnv);
   expect(robot.setReject).toHaveBeenCalled();
+
+  await env.DB.prepare("UPDATE thread SET status='closed' WHERE id=?").bind(threadId).run();
+  const closed = incoming({ sourceId: "<five@example.test>" });
+  await receiveThreadEmail(closed, apiEnv);
+  expect(closed.setReject).toHaveBeenCalled();
 });
+
 it("does nothing when email is disabled or the customer has no address", async () => {
-  const { apiEnv, send } = await queued();
+  const { apiEnv, send, messageId } = await queued();
   await env.DB.prepare("DELETE FROM email_delivery").run();
   await env.DB.prepare("UPDATE visitor SET email = NULL").run();
-  await enqueueReplyEmail(apiEnv, "msg_email_test");
+  await enqueueReplyEmail(apiEnv, messageId);
   await deliverPendingEmails(apiEnv);
   expect(send).not.toHaveBeenCalled();
 });
 
-async function makeDue() {
-  await env.DB.prepare("UPDATE email_delivery SET due_at=?")
-    .bind(Date.now() - 1)
-    .run();
-}
 it("waits ten minutes from publication and does not reset the deadline on retry", async () => {
-  const { apiEnv, send } = await queued();
+  const { apiEnv, send, messageId } = await queued();
   const row = await env.DB.prepare(
     "SELECT d.due_at,e.event_at FROM email_delivery d JOIN customer_transcript_entry e ON e.row_id=d.transcript_cursor",
   ).first<{ due_at: number; event_at: number }>();
   expect(row!.due_at - row!.event_at).toBe(600000);
-  await enqueueReplyEmail(apiEnv, "msg_email_test");
+  await enqueueReplyEmail(apiEnv, messageId);
   expect(await env.DB.prepare("SELECT due_at FROM email_delivery").first("due_at")).toBe(
     row!.due_at,
   );
   await deliverPendingEmails(apiEnv);
   expect(send).not.toHaveBeenCalled();
 });
+
 it("cancels durably when a client reads, including reads before enqueue", async () => {
-  const { apiEnv, send, threadId } = await queued();
+  const { apiEnv, send, threadId, messageId } = await queued();
   const cursor = String(
     await env.DB.prepare("SELECT transcript_cursor FROM email_delivery").first("transcript_cursor"),
   );
@@ -165,7 +270,7 @@ it("cancels durably when a client reads, including reads before enqueue", async 
     "cancelled",
   );
   await env.DB.prepare("DELETE FROM email_delivery").run();
-  await enqueueReplyEmail(apiEnv, "msg_email_test");
+  await enqueueReplyEmail(apiEnv, messageId);
   expect(await env.DB.prepare("SELECT status FROM email_delivery").first("status")).toBe(
     "cancelled",
   );
@@ -173,10 +278,10 @@ it("cancels durably when a client reads, including reads before enqueue", async 
   await deliverPendingEmails(apiEnv);
   expect(send).not.toHaveBeenCalled();
 });
+
 it("batches overdue replies, leaves newer replies pending, and avoids concurrent duplicates", async () => {
   const { apiEnv, send } = await queued();
   await makeDue();
-  // Separate canonical IDs mimic additional published replies, with the same route and deadline.
   await env.DB.prepare(`INSERT INTO email_delivery (message_id,route_token,sender,reply_to,subject,body,updated_at,due_at,transcript_cursor)
     SELECT 'second',route_token,sender,reply_to,subject,'Second reply',updated_at,due_at,transcript_cursor FROM email_delivery`).run();
   await env.DB.prepare(`INSERT INTO email_delivery (message_id,route_token,sender,reply_to,subject,body,updated_at,due_at,transcript_cursor)
@@ -193,6 +298,7 @@ it("batches overdue replies, leaves newer replies pending, and avoids concurrent
     ),
   ).toBe("pending");
 });
+
 it("suppresses a queued delivery to an address the customer has replaced", async () => {
   const { apiEnv, send } = await queued();
   await makeDue();
@@ -204,9 +310,9 @@ it("suppresses a queued delivery to an address the customer has replaced", async
   );
 });
 
-it("includes file links in customer follow-ups without operator-only email archives", async () => {
-  const { apiEnv, send } = await queued();
-  await env.DB.prepare("UPDATE message SET attachments=? WHERE id='msg_email_test'")
+it("includes file links in customer follow-ups and bounds previews safely", async () => {
+  const { apiEnv, send, messageId } = await queued();
+  await env.DB.prepare("UPDATE message SET attachments=? WHERE id=?")
     .bind(
       JSON.stringify([
         {
@@ -217,12 +323,8 @@ it("includes file links in customer follow-ups without operator-only email archi
           downloadUrl: "https://api.example.test/v1/files/download-token",
         },
       ]),
+      messageId,
     )
-    .run();
-  await env.DB.prepare(
-    "INSERT INTO email_source(message_id,raw_key,html_key,download_token,created_at) VALUES (?,?,?,?,?)",
-  )
-    .bind("msg_email_test", "private.eml", "private.html", "b".repeat(64), Date.now())
     .run();
   await makeDue();
   await deliverPendingEmails(apiEnv);
@@ -230,4 +332,10 @@ it("includes file links in customer follow-ups without operator-only email archi
     "Your export is ready.\ninvoice.pdf: https://api.example.test/v1/files/download-token",
   );
   expect(send.mock.calls[0]?.[0].html).toBeUndefined();
+
+  expect(await emailPreview({ html: "<p>A &amp; B &#x1F600;</p>" })).toBe("A & B 😀");
+  expect((await emailPreview({ text: "x".repeat(9000) })).length).toBeLessThanOrEqual(6000);
+  expect(customerEmailPreview(`reply to operator+${"a".repeat(32)}@example.com`)).toBe(
+    "reply to [private operator reply address]",
+  );
 });

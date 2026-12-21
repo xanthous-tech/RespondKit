@@ -1,8 +1,9 @@
 import { z } from "zod";
-import type { ParsedDiscordActivityInteraction } from "@respondkit/discord";
 import type { Env } from "./env";
 
 export class ActivityError extends Error {}
+
+export type ActivityKind = "all" | "pageviews" | "events";
 
 const connectionSchema = z.object({
   host: z.enum(["https://eu.posthog.com", "https://us.posthog.com"]),
@@ -10,7 +11,29 @@ const connectionSchema = z.object({
   endpoint: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
   version: z.number().int().positive(),
 });
+
+const responseSchema = z.object({
+  columns: z.array(z.string()).max(30),
+  results: z.array(z.array(z.unknown())).max(101),
+  endpoint_version: z.number().optional(),
+});
+
+const requiredColumns = [
+  "uuid",
+  "timestamp",
+  "event",
+  "distinct_id",
+  "page_path",
+  "surface",
+  "app_version",
+  "error_code",
+  "error_type",
+  "input_type",
+  "pipeline_mode",
+] as const;
+
 export type ActivityConnection = z.infer<typeof connectionSchema>;
+
 export interface ActivityEvent {
   id: string;
   timestamp: number;
@@ -18,13 +41,20 @@ export interface ActivityEvent {
   path: string;
   details: string;
 }
+
 export interface ActivityResult {
   events: ActivityEvent[];
   truncated: boolean;
   start: number;
   end: number;
   count: number;
-  kind: string;
+  kind: ActivityKind;
+}
+
+export interface FetchActivityOptions {
+  count: number;
+  minutes: number;
+  activityKind: ActivityKind;
 }
 
 export function activityConnection(env: Env, inboxId: string): ActivityConnection {
@@ -38,15 +68,16 @@ export function activityConnection(env: Env, inboxId: string): ActivityConnectio
       "PostHog activity configuration is invalid. Ask the server administrator to check it.",
     );
   }
-  if (!Object.hasOwn(connections, inboxId))
+  if (!Object.hasOwn(connections, inboxId)) {
     throw new ActivityError("PostHog activity is not configured for this inbox.");
+  }
   const parsed = connectionSchema.safeParse(connections[inboxId]);
-  if (!parsed.success)
+  if (!parsed.success) {
     throw new ActivityError("PostHog activity configuration is invalid for this inbox.");
+  }
   return parsed.data;
 }
 
-/** Strip markup, mentions, control characters and links from analytics-provided text. */
 export function activityText(value: string, limit = 160): string {
   return Array.from(
     value
@@ -59,18 +90,17 @@ export function activityText(value: string, limit = 160): string {
     .join("");
 }
 
-export async function fetchActivity(input: {
-  connection: ActivityConnection;
-  apiKey: string;
-  distinctId: string;
-  options: Pick<ParsedDiscordActivityInteraction, "count" | "minutes" | "activityKind">;
-  end: number;
-}): Promise<ActivityResult> {
-  const { count, minutes, activityKind } = input.options;
-  if (!input.distinctId.trim() || input.distinctId.length > 512)
+function validateActivityRequest(
+  distinctId: string,
+  options: FetchActivityOptions,
+  end: number,
+): { start: number; end: number } {
+  const { count, minutes, activityKind } = options;
+  if (!distinctId.trim() || distinctId.length > 512) {
     throw new ActivityError(
       "This customer has no valid PostHog distinct ID. The host app must supply one.",
     );
+  }
   if (
     !Number.isInteger(count) ||
     count < 1 ||
@@ -79,18 +109,163 @@ export async function fetchActivity(input: {
     minutes < 1 ||
     minutes > 10080 ||
     !["all", "pageviews", "events"].includes(activityKind)
-  )
+  ) {
     throw new ActivityError(
-      "Use count 1–100, minutes 1–10080, and kind all, pageviews, or events.",
+      "Use count 1-100, minutes 1-10080, and kind all, pageviews, or events.",
     );
-  if (!Number.isFinite(input.end) || input.end < 0)
+  }
+  if (!Number.isFinite(end) || end < 0) {
     throw new ActivityError("The activity time window is invalid.");
-  const end = Math.floor(input.end / 1000) * 1000;
-  const start = end - minutes * 60_000;
+  }
+  const roundedEnd = Math.floor(end / 1000) * 1000;
+  return { start: roundedEnd - minutes * 60_000, end: roundedEnd };
+}
+
+function allowedSystemEvents(activityKind: ActivityKind): readonly string[] {
+  if (activityKind === "pageviews") {
+    return ["$pageview"];
+  }
+  if (activityKind === "events") {
+    return ["$exception", "$rageclick"];
+  }
+  return ["$pageview", "$pageleave", "$screen", "$exception", "$rageclick"];
+}
+
+function readColumnValue(
+  row: readonly unknown[],
+  columns: readonly string[],
+  name: string,
+): string {
+  const value = row[columns.indexOf(name)];
+  if (value === null) {
+    return "";
+  }
+  if (typeof value !== "string") {
+    throw new Error("Unexpected activity column type");
+  }
+  return value;
+}
+
+function parseActivityRow(
+  row: readonly unknown[],
+  columns: readonly string[],
+  bounds: {
+    distinctId: string;
+    start: number;
+    end: number;
+    activityKind: ActivityKind;
+  },
+): ActivityEvent {
+  if (row.length !== columns.length) {
+    throw new Error("Row length mismatch");
+  }
+  const get = (name: string) => readColumnValue(row, columns, name);
+  const timestamp = Date.parse(get("timestamp"));
+  const event = get("event");
+  const distinctId = get("distinct_id");
+  if (
+    distinctId !== bounds.distinctId ||
+    !Number.isFinite(timestamp) ||
+    timestamp < bounds.start ||
+    timestamp > bounds.end ||
+    !event
+  ) {
+    throw new Error("Out of scope activity row");
+  }
+  const allowed = allowedSystemEvents(bounds.activityKind);
+  if (
+    (event.startsWith("$") && !allowed.includes(event)) ||
+    (bounds.activityKind === "pageviews" && event !== "$pageview")
+  ) {
+    throw new Error("Disallowed system event");
+  }
+  const id = get("uuid");
+  if (!id) {
+    throw new Error("Missing event UUID");
+  }
+  const path = get("page_path").split(/[?#]/, 1)[0] ?? "";
+  const details = requiredColumns
+    .slice(5)
+    .map((name) => {
+      const value = get(name);
+      return value ? `${name}: ${activityText(value, 60)}` : "";
+    })
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    id,
+    timestamp,
+    event: activityText(event, 100),
+    path: activityText(path, 180),
+    details,
+  };
+}
+
+function parseActivityBody(
+  text: string,
+  expectedVersion: number,
+  bounds: {
+    distinctId: string;
+    start: number;
+    end: number;
+    activityKind: ActivityKind;
+    count: number;
+  },
+): { events: ActivityEvent[]; truncated: boolean } {
+  if (text.length > 256_000) {
+    throw new Error("Response too large");
+  }
+  const data = responseSchema.parse(JSON.parse(text));
+  if (data.endpoint_version !== undefined && data.endpoint_version !== expectedVersion) {
+    throw new Error("Endpoint version mismatch");
+  }
+  if (
+    requiredColumns.some((name) => !data.columns.includes(name)) ||
+    new Set(data.columns).size !== data.columns.length
+  ) {
+    throw new Error("Unexpected activity columns");
+  }
+  const events: ActivityEvent[] = [];
+  const seen = new Set<string>();
+  for (const row of data.results) {
+    const parsed = parseActivityRow(row, data.columns, bounds);
+    if (seen.has(parsed.id)) {
+      continue;
+    }
+    seen.add(parsed.id);
+    events.push(parsed);
+  }
+  events.sort((a, b) => b.timestamp - a.timestamp || b.id.localeCompare(a.id));
+  return {
+    events: events.slice(0, bounds.count),
+    truncated: data.results.length > bounds.count,
+  };
+}
+
+function httpErrorGuidance(status: number): string {
+  if (status === 401 || status === 403) {
+    return "Check the configured key's project and endpoint:read permission.";
+  }
+  if (status === 429) {
+    return "PostHog is rate limited; try again shortly.";
+  }
+  return "Try again or check the saved PostHog endpoint.";
+}
+
+export async function fetchActivity(input: {
+  connection: ActivityConnection;
+  apiKey: string;
+  distinctId: string;
+  options: FetchActivityOptions;
+  end: number;
+}): Promise<ActivityResult> {
+  const { count, activityKind } = input.options;
+  const { start, end } = validateActivityRequest(input.distinctId, input.options, input.end);
   const utc = (value: number) => new Date(value).toISOString().slice(0, 19).replace("T", " ");
   const timeout = AbortSignal.timeout(12_000);
   const timedOut = (error: unknown) =>
     timeout.aborted || (error instanceof DOMException && error.name === "TimeoutError");
+
   let response: Response;
   try {
     response = await fetch(
@@ -98,7 +273,6 @@ export async function fetchActivity(input: {
       {
         method: "POST",
         headers: { authorization: `Bearer ${input.apiKey}`, "content-type": "application/json" },
-        // workerd supports manual/follow only. Reject 3xx below without forwarding credentials.
         redirect: "manual",
         signal: timeout,
         body: JSON.stringify({
@@ -121,225 +295,40 @@ export async function fetchActivity(input: {
     });
     throw new ActivityError(
       isTimeout
-        ? "PostHog did not respond in time. Run /activity again to retry."
-        : "The server could not send the PostHog request. Run /activity again; if it persists, ask the server administrator to check the connection.",
+        ? "PostHog did not respond in time. Retry the request."
+        : "The server could not send the PostHog request. Retry or ask the server administrator to check the connection.",
     );
   }
+
   if (!response.ok) {
-    const guidance =
-      response.status === 401 || response.status === 403
-        ? "Check the configured key's project and endpoint:read permission."
-        : response.status === 429
-          ? "PostHog is rate limited; try again shortly."
-          : "Try again or check the saved PostHog endpoint.";
-    throw new ActivityError(`PostHog activity failed (HTTP ${response.status}). ${guidance}`);
+    throw new ActivityError(
+      `PostHog activity failed (HTTP ${response.status}). ${httpErrorGuidance(response.status)}`,
+    );
   }
-  // Do not log provider bodies: they may contain credentials or unrelated analytics data.
+
   try {
     const text = await response.text();
-    if (text.length > 256_000) throw new Error();
-    const data = z
-      .object({
-        columns: z.array(z.string()).max(30),
-        results: z.array(z.array(z.unknown())).max(101),
-        endpoint_version: z.number().optional(),
-      })
-      .parse(JSON.parse(text));
-    if (data.endpoint_version !== undefined && data.endpoint_version !== input.connection.version)
-      throw new Error();
-    const names = [
-      "uuid",
-      "timestamp",
-      "event",
-      "distinct_id",
-      "page_path",
-      "surface",
-      "app_version",
-      "error_code",
-      "error_type",
-      "input_type",
-      "pipeline_mode",
-    ];
-    if (
-      names.some((name) => !data.columns.includes(name)) ||
-      new Set(data.columns).size !== data.columns.length
-    )
-      throw new Error();
-    const events: ActivityEvent[] = [];
-    const seen = new Set<string>();
-    for (const row of data.results) {
-      if (row.length !== data.columns.length) throw new Error();
-      const get = (name: string): string => {
-        const value = row[data.columns.indexOf(name)];
-        if (value === null) return "";
-        if (typeof value !== "string") throw new Error();
-        return value;
-      };
-      const timestamp = Date.parse(get("timestamp"));
-      const event = get("event");
-      if (
-        get("distinct_id") !== input.distinctId ||
-        !Number.isFinite(timestamp) ||
-        timestamp < start ||
-        timestamp > end ||
-        !event
-      )
-        throw new Error();
-      const allowedSystemEvents =
-        activityKind === "pageviews"
-          ? ["$pageview"]
-          : activityKind === "events"
-            ? ["$exception", "$rageclick"]
-            : ["$pageview", "$pageleave", "$screen", "$exception", "$rageclick"];
-      if (
-        (event.startsWith("$") && !allowedSystemEvents.includes(event)) ||
-        (activityKind === "pageviews" && event !== "$pageview")
-      )
-        throw new Error();
-      const id = get("uuid");
-      if (!id) throw new Error();
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const path = get("page_path").split(/[?#]/, 1)[0] ?? "";
-      events.push({
-        id,
-        timestamp,
-        event: activityText(event, 100),
-        path: activityText(path, 180),
-        details: names
-          .slice(5)
-          .map((name) => {
-            const value = get(name);
-            return value ? `${name}: ${activityText(value, 60)}` : "";
-          })
-          .filter(Boolean)
-          .join(" · "),
-      });
-    }
-    events.sort((a, b) => b.timestamp - a.timestamp || b.id.localeCompare(a.id));
+    const { events, truncated } = parseActivityBody(text, input.connection.version, {
+      distinctId: input.distinctId,
+      start,
+      end,
+      activityKind,
+      count,
+    });
     return {
-      events: events.slice(0, count),
-      truncated: data.results.length > count,
+      events,
+      truncated,
       start,
       end,
       count,
       kind: activityKind,
     };
   } catch (error) {
-    if (timedOut(error))
-      throw new ActivityError("PostHog did not respond in time. Run /activity again to retry.");
+    if (timedOut(error)) {
+      throw new ActivityError("PostHog did not respond in time. Retry the request.");
+    }
     throw new ActivityError(
-      "PostHog returned unexpected activity data. No activity was posted; check the endpoint configuration.",
+      "PostHog returned unexpected activity data. Check the endpoint configuration.",
     );
   }
-}
-
-/** PostHog's Activity scene accepts a DataTableNode in the URL's q fragment. */
-export function activityUrl(
-  connection: ActivityConnection,
-  result: ActivityResult,
-  distinctId: string,
-): string {
-  // Match PostHog's HogQL string escaping; identity is data, never an expression.
-  const escapes: Record<string, string> = {
-    "\\": "\\\\",
-    "'": "\\'",
-    "\b": "\\b",
-    "\f": "\\f",
-    "\r": "\\r",
-    "\n": "\\n",
-    "\t": "\\t",
-    "\0": "\\0",
-    "\x07": "\\a",
-    "\v": "\\v",
-  };
-  const literal = (value: string) => `'${Array.from(value, (c) => escapes[c] ?? c).join("")}'`;
-  const kinds =
-    result.kind === "pageviews"
-      ? "event = '$pageview'"
-      : result.kind === "events"
-        ? "not startsWith(event, '$') OR event IN ('$exception', '$rageclick')"
-        : "not startsWith(event, '$') OR event IN ('$pageview', '$pageleave', '$screen', '$exception', '$rageclick')";
-  const query = {
-    kind: "DataTableNode",
-    source: {
-      kind: "EventsQuery",
-      select: ["*", "event", "timestamp", "properties.$current_url", "distinct_id"],
-      where: [
-        `distinct_id = ${literal(distinctId)}`,
-        `timestamp >= toDateTime(${result.start / 1000}) AND timestamp <= toDateTime(${result.end / 1000})`,
-        `(${kinds})`,
-      ],
-      // EventsQuery's after/before are exclusive; the predicates above preserve our inclusive bounds.
-      after: new Date(result.start - 1000).toISOString(),
-      before: new Date(result.end + 1000).toISOString(),
-      orderBy: ["timestamp DESC", "uuid DESC"],
-      limit: result.count,
-      filterTestAccounts: false,
-    },
-  };
-  return `${connection.host}/project/${connection.projectId}/activity/explore#q=${encodeURIComponent(JSON.stringify(query))}`;
-}
-
-export function formatActivity(
-  result: ActivityResult,
-  distinctId: string,
-  timezone: string | null,
-  projectUrl: string,
-) {
-  let zone = timezone ?? "UTC";
-  try {
-    new Intl.DateTimeFormat("en-GB", { timeZone: zone }).format();
-  } catch {
-    zone = "UTC";
-  }
-  const day = new Intl.DateTimeFormat("en-GB", {
-    timeZone: zone,
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-  });
-  const time = new Intl.DateTimeFormat("en-GB", {
-    timeZone: zone,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
-  const stamp = (value: number) => `${day.format(value)} ${time.format(value)}`;
-  const title = `Customer activity · ${result.events.length} ${result.kind === "pageviews" ? "pageviews" : "events"}`;
-  const header = `${stamp(result.start)} → ${stamp(result.end)}\n${result.truncated ? `Latest ${result.count} · more matching events available\n` : ""}`;
-  let previousDay = "";
-  const lines = result.events.map((event) => {
-    const date = day.format(event.timestamp);
-    const heading = date !== previousDay ? `\n**${date}**\n` : "";
-    previousDay = date;
-    const label = result.kind === "pageviews" ? "" : ` **${event.event}**`;
-    return `${heading}\`${time.format(event.timestamp)}\`${label}${event.path ? `  \`${event.path}\`` : ""}${event.details ? `\n${event.details}` : ""}`;
-  });
-  const timeline = lines.length ? lines.join("\n") : "\nNo matching activity found.";
-  // Keep unusually long encoded identities out of Discord's embed URL field.
-  const linkFits = projectUrl.length <= 2048;
-  const full = `${title}\n${header}${zone}\nPostHog ID: ${activityText(distinctId, 512)}\n${timeline}\n\nPostHog: ${projectUrl}`;
-  const needsFile = header.length + timeline.length > 3800 || !linkFits;
-  const preview: string[] = [];
-  for (const line of lines) {
-    if (preview.length === 5 || preview.join("\n").length + line.length > 3500) break;
-    preview.push(line);
-  }
-  const description = needsFile
-    ? `${header}${preview.join("\n")}\n\nFull activity (${result.events.length} events) attached.${!linkFits ? " PostHog link included in attachment." : ""}`
-    : `${header}${timeline}`;
-  return {
-    embeds: [
-      {
-        title: `${title}${linkFits ? " ↗" : ""}`,
-        ...(linkFits ? { url: projectUrl } : {}),
-        description,
-        color: 0x5865f2,
-        footer: { text: `${zone} · Newest first${linkFits ? " · Open title in PostHog" : ""}` },
-      },
-    ],
-    ...(needsFile ? { file: full.replaceAll("**", "").replaceAll("`", "") } : {}),
-  };
 }

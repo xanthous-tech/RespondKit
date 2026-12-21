@@ -1,60 +1,24 @@
+import { findThreadById, messages, threads } from "@respondkit/conversations";
 import {
-  acceptOperatorIngress,
-  findThreadById,
-  messages,
-  messageTranslations,
-  threads,
-  translationJobs,
-} from "@respondkit/conversations";
-import { discordIntegrations, discordThreads } from "@respondkit/discord";
-import {
+  customers,
   findInboxByPublicId,
-  findVisitorCustomer,
+  visitorCustomers,
   visitors,
   type InboxContext,
 } from "@respondkit/workspaces";
-import { and, asc, desc, eq, gt, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, lte, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { activityConnection, ActivityError, fetchActivity } from "./activity-service";
 import { createDatabase } from "./db";
+import { enqueueReplyEmail } from "./email";
 import type { Env } from "./env";
-import { resolveTranslationLanguage } from "./language";
 import { readBearerToken } from "./session";
-import { translationEnabled } from "./translation-service";
-import { acceptWorkflow } from "./workflow-binding";
-import { agentOperatorEnvelopeSchema, type AgentOperatorEnvelope } from "./workflows/envelope";
 
 export async function agentTokenHash(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-export async function acceptAgentIngress(env: Env, envelope: AgentOperatorEnvelope) {
-  const stored = await env.DB.prepare("SELECT envelope FROM agent_reply WHERE message_id=?")
-    .bind(envelope.messageId)
-    .first<{ envelope: string }>();
-  if (
-    !stored ||
-    JSON.stringify(agentOperatorEnvelopeSchema.parse(JSON.parse(stored.envelope))) !==
-      JSON.stringify(envelope)
-  ) {
-    throw new Error("Agent reply is missing or the immutable ingress differs");
-  }
-  return acceptOperatorIngress(createDatabase(env.DB), {
-    id: envelope.messageId,
-    workspaceId: envelope.workspaceId,
-    inboxId: envelope.inboxId,
-    threadId: envelope.threadId,
-    workflowInstanceId: envelope.workflowInstanceId,
-    acceptedAt: new Date(envelope.acceptedAt),
-    originalEnglishText: envelope.originalText,
-    replyTranslation: envelope.replyTranslation,
-    replyTranslationRequest: envelope.replyTranslationRequest,
-    authorKind: "agent",
-    authorName: envelope.agent.name,
-  });
 }
 
 interface AgentAuth {
@@ -64,8 +28,9 @@ interface AgentAuth {
 
 async function authenticate(env: Env, authorization: string | undefined): Promise<AgentAuth> {
   const token = readBearerToken(authorization);
-  if (!token || token.length > 1024)
+  if (!token || token.length > 1024) {
     throw new HTTPException(401, { message: "A valid agent bearer token is required" });
+  }
   const hash = await agentTokenHash(token);
   const bytes = (value: string) =>
     Uint8Array.from(value.match(/../g)!, (pair) => parseInt(pair, 16));
@@ -77,8 +42,9 @@ async function authenticate(env: Env, authorization: string | undefined): Promis
       !key.startsWith("AGENT_TOKEN_") ||
       typeof value !== "string" ||
       !/^[a-f0-9]{64}$/.test(value)
-    )
+    ) {
       continue;
+    }
     if (
       (
         crypto.subtle as SubtleCrypto & { timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean }
@@ -88,10 +54,13 @@ async function authenticate(env: Env, authorization: string | undefined): Promis
       matches++;
     }
   }
-  if (matches !== 1 || !inboxId)
+  if (matches !== 1 || !inboxId) {
     throw new HTTPException(401, { message: "The agent credential is invalid" });
+  }
   const inbox = await findInboxByPublicId(createDatabase(env.DB), inboxId);
-  if (!inbox) throw new HTTPException(401, { message: "The agent inbox is unavailable" });
+  if (!inbox) {
+    throw new HTTPException(401, { message: "The agent inbox is unavailable" });
+  }
   const window = Math.floor(Date.now() / 60_000);
   const rate =
     await env.DB.prepare(`INSERT INTO agent_rate_limit(token_hash,window,count) VALUES (?,?,1)
@@ -99,8 +68,9 @@ async function authenticate(env: Env, authorization: string | undefined): Promis
     count=CASE WHEN agent_rate_limit.window=excluded.window THEN agent_rate_limit.count+1 ELSE 1 END RETURNING count`)
       .bind(hash, window)
       .first<{ count: number }>();
-  if (!rate || rate.count > 120)
+  if (!rate || rate.count > 120) {
     throw new HTTPException(429, { message: "Agent rate limit exceeded; retry next minute" });
+  }
   const name = z
     .string()
     .regex(/^[\p{L}\p{N} ._-]{1,80}$/u)
@@ -121,7 +91,7 @@ const replySchema = z.object({
     .max(6000)
     .refine((text) => text.trim().length > 0),
   idempotencyKey: z.string().min(1).max(128),
-  translate: z.string().min(2).max(35).default("off"),
+  translate: z.string().min(1).max(35).default("off"),
 });
 
 const storedRequestSchema = z.object({
@@ -151,11 +121,193 @@ function sameReplyRequest(
 
 async function requestJson(request: Request): Promise<unknown> {
   const text = await request.text();
-  if (text.length > 32_000) throw new HTTPException(400, { message: "Request is too large" });
+  if (text.length > 32_000) {
+    throw new HTTPException(400, { message: "Request is too large" });
+  }
   try {
     return JSON.parse(text);
   } catch {
     throw new HTTPException(400, { message: "Invalid JSON" });
+  }
+}
+
+async function persistAgentReplyAtomically(
+  env: Env,
+  input: {
+    messageId: string;
+    workspaceId: string;
+    inboxId: string;
+    threadId: string;
+    idempotencyKey: string;
+    canonicalRequest: string;
+    authorName: string;
+    text: string;
+    nowMs: number;
+  },
+): Promise<boolean> {
+  const envelopeJson = JSON.stringify({
+    messageId: input.messageId,
+    workspaceId: input.workspaceId,
+    inboxId: input.inboxId,
+    threadId: input.threadId,
+    acceptedAt: new Date(input.nowMs).toISOString(),
+    originalText: input.text,
+    authorKind: "agent",
+    authorName: input.authorName,
+  });
+
+  const [insertedReply] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
+       SELECT ?,workspace_id,inbox_id,id,?,?,?,?
+       FROM thread WHERE id=? AND workspace_id=? AND inbox_id=? AND status='open'
+       ON CONFLICT(inbox_id,idempotency_key) DO NOTHING
+       RETURNING message_id`,
+    ).bind(
+      input.messageId,
+      input.idempotencyKey,
+      input.canonicalRequest,
+      envelopeJson,
+      input.nowMs,
+      input.threadId,
+      input.workspaceId,
+      input.inboxId,
+    ),
+    env.DB.prepare(
+      `INSERT INTO message(
+         id,workspace_id,inbox_id,thread_id,client_message_id,workflow_instance_id,
+         direction,attachments,author_kind,author_name,
+         original_text,original_language,reply_translation,reply_translation_request,
+         customer_visible_text,customer_visible_language,operator_visible_text,
+         accepted_at,processing_generation,processing_status,customer_availability,
+         operator_projection_status,discord_audit_status,created_at,updated_at
+       )
+       SELECT
+         r.message_id,r.workspace_id,r.inbox_id,r.thread_id,NULL,r.message_id,
+         'operator_to_customer','[]','agent',?,
+         ?,NULL,'off','off',
+         ?,NULL,?,
+         ?,1,'succeeded','available',
+         'not_applicable','not_applicable',?,?
+       FROM agent_reply r
+       JOIN thread t ON t.id=r.thread_id AND t.workspace_id=r.workspace_id AND t.inbox_id=r.inbox_id
+       WHERE r.message_id=? AND r.workspace_id=? AND r.inbox_id=? AND r.thread_id=? AND t.status='open'
+       ON CONFLICT DO NOTHING`,
+    ).bind(
+      input.authorName,
+      input.text,
+      input.text,
+      input.text,
+      input.nowMs,
+      input.nowMs,
+      input.nowMs,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+    ),
+    env.DB.prepare(
+      `INSERT INTO customer_transcript_entry(
+         workspace_id,inbox_id,thread_id,message_id,processing_generation,event_kind,event_at
+       )
+       SELECT workspace_id,inbox_id,thread_id,id,processing_generation,'available',updated_at
+       FROM message
+       WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
+         AND processing_generation=1
+         AND customer_availability='available'
+         AND customer_visible_text IS NOT NULL
+       ON CONFLICT DO NOTHING`,
+    ).bind(input.messageId, input.workspaceId, input.inboxId, input.threadId),
+    env.DB.prepare(
+      `UPDATE thread
+       SET
+         last_activity_at = max(last_activity_at, (
+           SELECT accepted_at FROM message
+           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+         )),
+         updated_at = max(updated_at, (
+           SELECT accepted_at FROM message
+           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+         )),
+         last_agent_at = CASE
+           WHEN last_agent_at IS NULL THEN (
+             SELECT accepted_at FROM message
+             WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+           )
+           ELSE max(last_agent_at, (
+             SELECT accepted_at FROM message
+             WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=? LIMIT 1
+           ))
+         END,
+         latest_reply_cursor = max(
+           latest_reply_cursor,
+           coalesce((
+             SELECT row_id FROM customer_transcript_entry
+             WHERE message_id=? AND processing_generation=1 AND event_kind='available' LIMIT 1
+           ), latest_reply_cursor)
+         )
+       WHERE id=? AND workspace_id=? AND inbox_id=?
+         AND EXISTS (
+           SELECT 1 FROM message
+           WHERE id=? AND workspace_id=? AND inbox_id=? AND thread_id=?
+         )`,
+    ).bind(
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+      input.messageId,
+      input.threadId,
+      input.workspaceId,
+      input.inboxId,
+      input.messageId,
+      input.workspaceId,
+      input.inboxId,
+      input.threadId,
+    ),
+  ]);
+
+  return (insertedReply?.results?.length ?? 0) > 0;
+}
+
+async function fetchThreadActivity(
+  env: Env,
+  inboxId: string,
+  posthogDistinctId: string | null | undefined,
+): Promise<unknown> {
+  const configured = JSON.parse(env.POSTHOG_ACTIVITY_INBOXES ?? "{}");
+  if (!Object.hasOwn(configured, inboxId)) {
+    return null;
+  }
+  try {
+    const apiKey = env[`POSTHOG_API_KEY_${inboxId}`];
+    if (!apiKey || !posthogDistinctId) {
+      throw new ActivityError("PostHog key or customer distinct ID is missing");
+    }
+    return await fetchActivity({
+      connection: activityConnection(env, inboxId),
+      apiKey,
+      distinctId: posthogDistinctId,
+      options: { count: 20, minutes: 10080, activityKind: "all" },
+      end: Date.now(),
+    });
+  } catch (error) {
+    if (!(error instanceof ActivityError)) {
+      throw error;
+    }
+    return { error: error.message };
   }
 }
 
@@ -185,17 +337,6 @@ export function createAgentApp() {
       .select({
         thread: threads,
         visitor: visitors,
-        discordThreadId: discordThreads.discordThreadId,
-        guildId: discordIntegrations.guildId,
-        lastCustomerAt: sql<
-          number | null
-        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='customer_to_operator')`,
-        lastOperatorAt: sql<
-          number | null
-        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='operator_to_customer' AND (author_kind IS NULL OR author_kind<>'agent'))`,
-        lastAgentAt: sql<
-          number | null
-        >`(SELECT max(accepted_at) FROM message WHERE workspace_id=${threads.workspaceId} AND thread_id=${threads.id} AND direction='operator_to_customer' AND author_kind='agent')`,
       })
       .from(threads)
       .innerJoin(
@@ -206,8 +347,6 @@ export function createAgentApp() {
           eq(visitors.workspaceId, threads.workspaceId),
         ),
       )
-      .leftJoin(discordThreads, eq(discordThreads.threadId, threads.id))
-      .leftJoin(discordIntegrations, eq(discordIntegrations.id, discordThreads.integrationId))
       .where(
         and(
           eq(threads.workspaceId, inbox.workspaceId),
@@ -232,16 +371,11 @@ export function createAgentApp() {
       threads: page.map((row) => ({
         ...row.thread,
         state: row.thread.status,
-        lastCustomerAt:
-          row.lastCustomerAt === null ? null : new Date(row.lastCustomerAt).toISOString(),
-        lastOperatorAt:
-          row.lastOperatorAt === null ? null : new Date(row.lastOperatorAt).toISOString(),
-        lastAgentAt: row.lastAgentAt === null ? null : new Date(row.lastAgentAt).toISOString(),
+        lastCustomerAt: row.thread.lastCustomerAt?.toISOString() ?? null,
+        lastOperatorAt: row.thread.lastOperatorAt?.toISOString() ?? null,
+        lastAgentAt: row.thread.lastAgentAt?.toISOString() ?? null,
         visitor: row.visitor,
-        discordThreadUrl:
-          row.guildId && row.discordThreadId
-            ? `https://discord.com/channels/${row.guildId}/${row.discordThreadId}`
-            : null,
+        discordThreadUrl: null,
       })),
       nextCursor:
         rows.length > query.limit && last
@@ -250,29 +384,30 @@ export function createAgentApp() {
     });
   });
 
-  app.use("/threads/:id/*", async (c, next) => {
-    const { inbox } = c.get("agent");
-    const thread = await findThreadById(createDatabase(c.env.DB), {
-      ...inbox,
-      threadId: c.req.param("id")!,
-    });
-    if (!thread) throw new HTTPException(404, { message: "Thread not found" });
-    await next();
-  });
-
   app.get("/threads/:id", async (c) => {
     const { inbox } = c.get("agent");
     const db = createDatabase(c.env.DB);
     const thread = await findThreadById(db, { ...inbox, threadId: c.req.param("id") });
-    if (!thread) throw new HTTPException(404, { message: "Thread not found" });
+    if (!thread) {
+      throw new HTTPException(404, { message: "Thread not found" });
+    }
     const query = z
       .object({
         cursor: z.coerce.number().int().nonnegative().default(0),
         limit: z.coerce.number().int().min(1).max(100).default(100),
       })
       .parse(c.req.query());
-    const [visitor] = await db.select().from(visitors).where(eq(visitors.id, thread.visitorId));
-    const identity = await findVisitorCustomer(db, thread.visitorId);
+    const [visitorRow] = await db
+      .select({
+        visitor: visitors,
+        verifiedUserId: customers.userId,
+      })
+      .from(visitors)
+      .leftJoin(visitorCustomers, eq(visitorCustomers.visitorId, visitors.id))
+      .leftJoin(customers, eq(customers.id, visitorCustomers.customerId))
+      .where(eq(visitors.id, thread.visitorId))
+      .limit(1);
+    const visitor = visitorRow?.visitor;
     const fetched = await db
       .select()
       .from(messages)
@@ -288,77 +423,20 @@ export function createAgentApp() {
       .limit(query.limit + 1);
     const page = fetched.slice(0, query.limit);
     const lastRowId = page.at(-1)?.rowId;
-    const pageMessageIds =
-      lastRowId === undefined
-        ? null
-        : sql`SELECT id FROM message WHERE thread_id=${thread.id} AND inbox_id=${inbox.inboxId} AND row_id>${query.cursor} AND row_id<=${lastRowId}`;
-    const translations =
-      pageMessageIds === null
-        ? []
-        : await db
-            .select()
-            .from(messageTranslations)
-            .where(
-              and(
-                eq(messageTranslations.threadId, thread.id),
-                eq(messageTranslations.inboxId, inbox.inboxId),
-                sql`${messageTranslations.messageId} IN (${pageMessageIds})`,
-              ),
-            );
-    const jobs =
-      pageMessageIds === null
-        ? []
-        : await db
-            .select()
-            .from(translationJobs)
-            .where(
-              and(
-                eq(translationJobs.threadId, thread.id),
-                eq(translationJobs.status, "succeeded"),
-                sql`${translationJobs.messageId} IN (${pageMessageIds})`,
-              ),
-            );
-    let activity: unknown = null;
-    const configured = JSON.parse(c.env.POSTHOG_ACTIVITY_INBOXES ?? "{}");
-    if (Object.hasOwn(configured, inbox.inboxId)) {
-      try {
-        const apiKey = c.env[`POSTHOG_API_KEY_${inbox.inboxId}`];
-        if (!apiKey || !visitor?.posthogDistinctId)
-          throw new ActivityError("PostHog key or customer distinct ID is missing");
-        activity = await fetchActivity({
-          connection: activityConnection(c.env, inbox.inboxId),
-          apiKey,
-          distinctId: visitor.posthogDistinctId,
-          options: { count: 20, minutes: 10080, activityKind: "all" },
-          end: Date.now(),
-        });
-      } catch (error) {
-        if (!(error instanceof ActivityError)) throw error;
-        activity = { error: error.message };
-      }
-    }
-    const mapping = await c.env.DB.prepare(
-      "SELECT dt.discord_thread_id,di.guild_id FROM discord_thread dt JOIN discord_integration di ON di.id=dt.integration_id WHERE dt.thread_id=? AND dt.state='ready'",
-    )
-      .bind(thread.id)
-      .first<{ discord_thread_id: string; guild_id: string }>();
+    const activity = await fetchThreadActivity(c.env, inbox.inboxId, visitor?.posthogDistinctId);
     return c.json({
       thread: { ...thread, state: thread.status },
       visitor,
-      verifiedUserId: identity?.userId ?? null,
-      discordThreadUrl: mapping
-        ? `https://discord.com/channels/${mapping.guild_id}/${mapping.discord_thread_id}`
-        : null,
+      verifiedUserId: visitorRow?.verifiedUserId ?? null,
+      discordThreadUrl: null,
       messages: page.map((message) => ({
         ...message,
         attachments: (message.attachments ?? []).map((attachment) => ({
           ...attachment,
           agentDownloadPath: `/v1/agent/threads/${encodeURIComponent(thread.id)}/attachments/${encodeURIComponent(attachment.id)}`,
         })),
-        translations: translations.filter((t) => t.messageId === message.id),
-        onDemandTranslations: jobs
-          .filter((job) => job.messageId === message.id)
-          .map((job) => JSON.parse(job.resultJson!)),
+        translations: [],
+        onDemandTranslations: [],
       })),
       through: String(lastRowId ?? query.cursor),
       nextCursor:
@@ -369,110 +447,98 @@ export function createAgentApp() {
 
   app.post("/threads/:id/replies", async (c) => {
     const auth = c.get("agent");
-    const request = replySchema.parse(await requestJson(c.req.raw));
     const threadId = c.req.param("id");
+    const db = createDatabase(c.env.DB);
+    const thread = await findThreadById(db, { ...auth.inbox, threadId });
+    if (!thread) {
+      throw new HTTPException(404, { message: "Thread not found" });
+    }
+    const request = replySchema.parse(await requestJson(c.req.raw));
+    if (request.translate !== "off") {
+      throw new HTTPException(400, {
+        message:
+          "Backend translation has been removed; post translated text directly with translate omitted or 'off'",
+      });
+    }
+
     const canonicalPayload = {
       threadId,
       text: request.text,
-      translate: request.translate,
+      translate: "off",
     };
     const canonicalRequest = JSON.stringify(canonicalPayload);
-    const db = createDatabase(c.env.DB);
     let stored = await c.env.DB.prepare(
-      "SELECT envelope,request_json FROM agent_reply WHERE inbox_id=? AND idempotency_key=?",
+      "SELECT message_id,request_json FROM agent_reply WHERE inbox_id=? AND idempotency_key=?",
     )
       .bind(auth.inbox.inboxId, request.idempotencyKey)
-      .first<{ envelope: string; request_json: string }>();
+      .first<{ message_id: string; request_json: string }>();
+
     if (!stored) {
-      const thread = (await findThreadById(db, { ...auth.inbox, threadId }))!;
-      let translate = request.translate;
-      if (translate !== "off") {
-        if (!translationEnabled(c.env, auth.inbox.inboxId))
-          throw new HTTPException(409, { message: "Translation is not enabled for this inbox" });
-        if (translate === "customer") {
-          if (!thread.customerLanguage)
-            throw new HTTPException(409, {
-              message: "Customer language is unknown; specify a language code",
-            });
-          translate = thread.customerLanguage;
-        } else {
-          try {
-            translate = await resolveTranslationLanguage(c.env, translate);
-          } catch {
-            throw new HTTPException(400, {
-              message:
-                "Invalid translation language: use a code such as my or a name such as Burmese",
-            });
-          }
-        }
+      if (thread.status !== "open") {
+        throw new HTTPException(409, { message: "Thread is closed" });
       }
       const identity = await agentTokenHash(
         JSON.stringify(["reply/v2", auth.inbox.inboxId, request.idempotencyKey]),
       );
-      const envelope = agentOperatorEnvelopeSchema.parse({
-        schema: "respondkit.workflow-message/1",
-        source: "agent",
-        direction: "operator_to_customer",
+      const messageId = `msg_agent_${identity}`;
+      const inserted = await persistAgentReplyAtomically(c.env, {
+        messageId,
         workspaceId: auth.inbox.workspaceId,
         inboxId: auth.inbox.inboxId,
         threadId,
-        visitorId: thread.visitorId,
-        messageId: `msg_agent_${identity}`,
-        workflowInstanceId: `agent_${identity}`,
-        acceptedAt: new Date().toISOString(),
-        originalText: request.text,
-        replyTranslation: translate,
-        replyTranslationRequest: request.translate,
-        agent: {
-          name: auth.name,
-        },
+        idempotencyKey: request.idempotencyKey,
+        canonicalRequest,
+        authorName: auth.name,
+        text: request.text,
+        nowMs: Date.now(),
       });
-      await c.env.DB.prepare(`INSERT INTO agent_reply(message_id,workspace_id,inbox_id,thread_id,idempotency_key,request_json,envelope,created_at)
-        SELECT ?,workspace_id,inbox_id,id,?,?,?,?
-        FROM thread WHERE id=? AND inbox_id=? AND status='open'
-        ON CONFLICT(inbox_id,idempotency_key) DO NOTHING`)
-        .bind(
-          envelope.messageId,
-          request.idempotencyKey,
-          canonicalRequest,
-          JSON.stringify(envelope),
-          Date.now(),
-          threadId,
-          auth.inbox.inboxId,
-        )
-        .run();
+      if (inserted) {
+        await enqueueReplyEmail(c.env, messageId);
+        return c.json(
+          {
+            messageId,
+            status: "available",
+            acceptance: "created",
+            workflowStatus: null,
+            processingStatus: "succeeded",
+            failureCode: null,
+          },
+          202,
+        );
+      }
       stored = await c.env.DB.prepare(
-        "SELECT envelope,request_json FROM agent_reply WHERE inbox_id=? AND idempotency_key=?",
+        "SELECT message_id,request_json FROM agent_reply WHERE inbox_id=? AND idempotency_key=?",
       )
         .bind(auth.inbox.inboxId, request.idempotencyKey)
-        .first();
-      if (!stored) throw new HTTPException(409, { message: "Thread is closed" });
+        .first<{ message_id: string; request_json: string }>();
+      if (!stored) {
+        throw new HTTPException(409, { message: "Thread is closed" });
+      }
     }
-    if (!sameReplyRequest(stored.request_json, canonicalPayload))
+
+    if (!sameReplyRequest(stored.request_json, canonicalPayload)) {
       throw new HTTPException(409, {
         message: "Idempotency key belongs to another immutable reply",
       });
-    const envelope = agentOperatorEnvelopeSchema.parse(JSON.parse(stored.envelope));
-    const acceptance = await acceptWorkflow(
-      c.env.MESSAGE_WORKFLOW,
-      envelope.workflowInstanceId,
-      envelope,
-    );
+    }
     const message = await db
       .select()
       .from(messages)
-      .where(eq(messages.id, envelope.messageId))
+      .where(eq(messages.id, stored.message_id))
       .get();
+    if (message?.customerAvailability === "available") {
+      await enqueueReplyEmail(c.env, stored.message_id);
+    }
     return c.json(
       {
-        messageId: envelope.messageId,
+        messageId: stored.message_id,
         status: message?.customerAvailability === "available" ? "available" : "accepted",
-        acceptance: acceptance.kind === "unknown" ? "acceptance_unknown" : acceptance.kind,
-        workflowStatus: acceptance.kind === "existing" ? acceptance.status.status : null,
+        acceptance: "existing",
+        workflowStatus: null,
         processingStatus: message?.processingStatus ?? null,
         failureCode: message?.failureCode ?? null,
       },
-      acceptance.kind === "unknown" ? 503 : 202,
+      202,
     );
   });
 
@@ -489,11 +555,16 @@ export function createAgentApp() {
     )
       .bind(attachmentId, inbox.inboxId, inbox.workspaceId, threadId, inbox.inboxId)
       .first<{ object_key: string; name: string; content_type: string; size: number }>();
-    if (!row) throw new HTTPException(404, { message: "Attachment not found in this thread" });
-    if (!c.env.ATTACHMENTS)
+    if (!row) {
+      throw new HTTPException(404, { message: "Attachment not found in this thread" });
+    }
+    if (!c.env.ATTACHMENTS) {
       throw new HTTPException(503, { message: "Attachments are not configured." });
+    }
     const object = await c.env.ATTACHMENTS.get(row.object_key);
-    if (!object) throw new HTTPException(404, { message: "Attachment content is missing" });
+    if (!object) {
+      throw new HTTPException(404, { message: "Attachment content is missing" });
+    }
     return new Response(object.body, {
       headers: {
         "Content-Type": "application/octet-stream",

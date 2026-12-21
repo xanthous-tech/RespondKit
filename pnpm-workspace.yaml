@@ -3,7 +3,6 @@ packages:
   - packages/*
 
 catalog:
-  "@ai-sdk/google": 4.0.51
   "@arethetypeswrong/core": ^0.18.5
   "@barney-media/crap-typescript": 2.0.2
   "@base-ui/react": 1.7.0
@@ -25,7 +24,6 @@ catalog:
   "@types/react-dom": 19.2.5
   "@vitejs/plugin-react": ^5.0.0
   "@vitest/coverage-v8": 5.1.2
-  ai: 7.0.79
   class-variance-authority: 0.7.1
   clsx: 2.1.1
   drizzle-kit: 1.0.0-rc.6
