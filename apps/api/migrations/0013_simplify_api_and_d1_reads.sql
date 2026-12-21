@@ -188,7 +188,8 @@ SET
     WHERE m.workspace_id = thread.workspace_id
       AND m.thread_id = thread.id
       AND m.direction = 'operator_to_customer'
-      AND (m.author_kind IS NULL OR m.author_kind <> 'agent')
+      AND m.customer_availability = 'available'
+      AND m.author_kind IS NOT 'agent'
   ),
   last_agent_at = (
     SELECT max(m.accepted_at)
@@ -196,25 +197,61 @@ SET
     WHERE m.workspace_id = thread.workspace_id
       AND m.thread_id = thread.id
       AND m.direction = 'operator_to_customer'
+      AND m.customer_availability = 'available'
       AND m.author_kind = 'agent'
-  ),
+  );
+
+UPDATE thread
+SET
   last_activity_at = max(
     last_activity_at,
-    coalesce((
-      SELECT max(m.accepted_at)
-      FROM message m
-      WHERE m.workspace_id = thread.workspace_id
-        AND m.thread_id = thread.id
-    ), last_activity_at)
+    coalesce(last_customer_at, 0),
+    coalesce(last_operator_at, 0),
+    coalesce(last_agent_at, 0)
   ),
   updated_at = max(
     updated_at,
-    coalesce((
-      SELECT max(m.accepted_at)
-      FROM message m
-      WHERE m.workspace_id = thread.workspace_id
-        AND m.thread_id = thread.id
-    ), updated_at)
+    coalesce(last_customer_at, 0),
+    coalesce(last_operator_at, 0),
+    coalesce(last_agent_at, 0)
   );
+
+-- These keep the thread columns above correct no matter which Worker version writes the message.
+-- That covers the gap between migrating and deploying, and a rollback.
+-- The previous Worker may never mark a customer message 'available', so customers count on arrival.
+CREATE TRIGGER track_customer_message AFTER INSERT ON message
+WHEN NEW.direction = 'customer_to_operator'
+BEGIN
+  UPDATE thread
+  SET
+    last_customer_at = max(coalesce(last_customer_at, 0), NEW.accepted_at),
+    last_activity_at = max(last_activity_at, NEW.accepted_at),
+    updated_at = max(updated_at, NEW.accepted_at)
+  WHERE id = NEW.thread_id;
+END;
+
+CREATE TRIGGER track_available_reply AFTER INSERT ON customer_transcript_entry
+WHEN NEW.event_kind = 'available'
+BEGIN
+  UPDATE thread
+  SET
+    latest_reply_cursor = max(thread.latest_reply_cursor, NEW.row_id),
+    last_operator_at = iif(
+      m.author_kind IS NOT 'agent',
+      max(coalesce(thread.last_operator_at, 0), m.accepted_at),
+      thread.last_operator_at
+    ),
+    last_agent_at = iif(
+      m.author_kind IS 'agent',
+      max(coalesce(thread.last_agent_at, 0), m.accepted_at),
+      thread.last_agent_at
+    ),
+    last_activity_at = max(thread.last_activity_at, m.accepted_at),
+    updated_at = max(thread.updated_at, NEW.event_at)
+  FROM message m
+  WHERE m.id = NEW.message_id
+    AND m.direction = 'operator_to_customer'
+    AND thread.id = NEW.thread_id;
+END;
 
 CREATE INDEX IF NOT EXISTS attachment_message_idx ON attachment(message_id);

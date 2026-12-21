@@ -26,8 +26,6 @@ packages/
   api-client/   retry-safe customer API client
   react/        embeddable Tailwind v4 + shadcn customer widget
   react-native/ native React Native screen and TypeScript store
-  workspaces/   workspace/product/inbox/origin/visitor persistence
-  conversations/ thread, message, and transcript cursor persistence
 ```
 
 Feature packages export TypeScript source directly. Only `apps/api`, `apps/web`, and `apps/widget` build production bundles.

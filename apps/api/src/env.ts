@@ -1,16 +1,23 @@
+export interface OutgoingEmailMessage {
+  readonly from: string;
+  readonly to: string;
+  readonly replyTo: string;
+  readonly subject: string;
+  readonly text: string;
+  readonly html?: string;
+  readonly headers: Record<string, string>;
+}
+
+export type IncomingEmail = Pick<
+  ForwardableEmailMessage,
+  "from" | "to" | "headers" | "raw" | "rawSize" | "setReject"
+>;
+
 export interface Env {
   readonly PUBLIC_API_URL?: string;
   readonly ATTACHMENTS?: R2Bucket;
   readonly EMAIL?: {
-    send(message: {
-      from: string;
-      to: string;
-      replyTo: string;
-      subject: string;
-      text: string;
-      html?: string;
-      headers: Record<string, string>;
-    }): Promise<{ messageId: string }>;
+    send(message: OutgoingEmailMessage): Promise<{ messageId: string }>;
   };
   readonly POSTHOG_ACTIVITY_INBOXES?: string;
   readonly [key: `POSTHOG_API_KEY_${string}`]: string | undefined;

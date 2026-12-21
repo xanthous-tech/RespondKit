@@ -1,8 +1,8 @@
 import { applyD1Migrations, env, reset, type D1Migration } from "cloudflare:test";
 import { expect, it, vi } from "vite-plus/test";
 import { createTestEnv, seedTopology, TEST_TOPOLOGY } from "../test/fixtures";
-import { agentTokenHash } from "./agent-api";
-import { deliverPendingEmails } from "./email";
+import { runScheduledEmailDelivery } from "./backend/boundary";
+import { sha256Hex } from "./domain/crypto";
 import { createHttpApp } from "./http";
 
 declare const __D1_MIGRATIONS__: D1Migration[];
@@ -123,7 +123,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
   const threadRow = { visitor_id: visitorId };
 
   const idempotencyKey = "pre-deploy-send-key";
-  const identity = await agentTokenHash(JSON.stringify([TEST_TOPOLOGY.inboxId, idempotencyKey]));
+  const identity = await sha256Hex(JSON.stringify([TEST_TOPOLOGY.inboxId, idempotencyKey]));
   const sentMessageId = `msg_agent_${identity}`;
   const sentWorkflowId = `agent_${identity}`;
   const sentAcceptedAt = "2026-11-20T10:00:00.000Z";
@@ -151,7 +151,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
     agent: { name: "Helper", mode: "send" },
   };
   const droppedDraftKey = "dropped-draft-key";
-  const v1DroppedIdentity = await agentTokenHash(
+  const v1DroppedIdentity = await sha256Hex(
     JSON.stringify([TEST_TOPOLOGY.inboxId, droppedDraftKey]),
   );
   const v1DroppedMessageId = `msg_agent_${v1DroppedIdentity}`;
@@ -247,7 +247,11 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
       name: string;
     }>()
   ).results.map((r) => r.name);
-  expect(remainingTriggers).toEqual(["cancel_read_emails"]);
+  expect(remainingTriggers).toEqual([
+    "cancel_read_emails",
+    "track_available_reply",
+    "track_customer_message",
+  ]);
 
   const attachmentIndexes = (
     await env.DB.prepare("PRAGMA index_list(attachment)").all<{ name: string }>()
@@ -295,7 +299,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
   const send = vi.fn().mockResolvedValue({ messageId: "provider-legacy-cfg" });
   const apiEnv = {
     ...createTestEnv({ EMAIL: { send } }),
-    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await agentTokenHash(token),
+    [`AGENT_TOKEN_${TEST_TOPOLOGY.inboxId}`]: await sha256Hex(token),
     [`AGENT_NAME_${TEST_TOPOLOGY.inboxId}`]: "Helper",
   };
   const app = createHttpApp();
@@ -354,7 +358,7 @@ it("upgrades populated 0011 through 0013 preserving legacy tables, dropping queu
   expect(reusedBody.status).toBe("available");
 
   await env.DB.prepare("UPDATE email_delivery SET due_at=0").run();
-  await deliverPendingEmails(apiEnv);
+  await runScheduledEmailDelivery(apiEnv);
   expect(send).toHaveBeenCalledTimes(1);
 });
 
@@ -611,7 +615,7 @@ it("promotes untranslated in-flight messages, fails translated in-flight replies
   expect(openThread).toEqual({
     latest_reply_cursor: agentEntry!.row_id,
     last_customer_at: 2200,
-    last_operator_at: 2400,
+    last_operator_at: 2300,
     last_agent_at: 2600,
     last_activity_at: 2600,
     updated_at: 2600,

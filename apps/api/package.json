@@ -16,10 +16,9 @@
     "config:apply": "vp exec tsx scripts/config-apply.ts"
   },
   "dependencies": {
-    "@respondkit/conversations": "workspace:*",
     "@respondkit/protocol": "workspace:*",
-    "@respondkit/workspaces": "workspace:*",
     "drizzle-orm": "catalog:",
+    "effect": "catalog:",
     "entities": "catalog:",
     "hono": "catalog:",
     "postal-mime": "catalog:",
@@ -27,6 +26,7 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "catalog:",
+    "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "drizzle-kit": "catalog:",
     "tsx": "catalog:",
